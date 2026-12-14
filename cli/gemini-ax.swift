@@ -40,6 +40,7 @@ struct Out {
     var mode: String?
     var generating: Bool?
     var elapsedSec: Double?
+    var convID: String?
 
     func emit() -> Never {
         var parts: [String] = []
@@ -62,6 +63,7 @@ struct Out {
         if let m = mode { parts.append("\"mode\":\"\(jsonEscape(m))\"") }
         if let g = generating { parts.append("\"generating\":\(g)") }
         if let e = elapsedSec { parts.append(String(format: "\"elapsed_sec\":%.2f", e)) }
+        if let c = convID { parts.append("\"conv_id\":\"\(jsonEscape(c))\"") }
         print("{" + parts.joined(separator: ",") + "}")
         fflush(stdout)
         exit(ok ? 0 : 1)
@@ -190,12 +192,19 @@ func newChatButton() -> AXUIElement? {
     }
 }
 
-/// 侧栏根（只用于会话列表）
+/// 侧栏根：直接定位 AXOutline（Sidebar）。
+/// 注意：不要用 pane[0]——那样外层 Group 会引入无关节点与深度消耗。
 func axSidebar() -> AXUIElement? {
     guard let w = axWindow() else { return nil }
+    // 先取 SplitGroup 的第一个 pane（侧栏），再在其中找 AXOutline。
+    // 直接全窗口浅搜会命中主内容区的其他 outline 或超时。
     if let split = findShallow(w, maxDepth: 6, { axStr($0, kAXRoleAttribute) == "AXSplitGroup" }),
-       let first = axChildren(split).first {
-        return first
+       let pane = axChildren(split).first,
+       let outline = findBounded(pane, 0, 20, 800, { el in
+           axStr(el, kAXRoleAttribute) == "AXOutline"
+               && axStr(el, kAXDescriptionAttribute) == "Sidebar"
+       }) {
+        return outline
     }
     return w
 }
@@ -279,22 +288,27 @@ func ensureAccessible() {
 
 // MARK: - 会话
 
+/// 列出侧栏里的全部会话。
+/// 实测 AXOutline 一次就带出全部行（约 90 行 / 77 个会话），不依赖滚动。
 func listConversations() -> [(id: String, title: String)] {
     guard let w = axSidebar() else { return [] }
     var seen = Set<String>()
     var out: [(String, String)] = []
-    _ = findAll(w, depth: 0, { el in
-        guard axStr(el, kAXRoleAttribute) == "AXButton" else { return false }
-        let id = axStr(el, kAXIdentifierAttribute)
-        guard id.hasPrefix(C.convPrefix), !seen.contains(id) else { return false }
-        seen.insert(id)
-        var t = axStr(el, kAXDescriptionAttribute)
-        t = t.replacingOccurrences(of: ", In progress", with: "")
-             .replacingOccurrences(of: ", Ready", with: "")
-             .trimmingCharacters(in: .whitespacesAndNewlines)
-        out.append((id, t))
-        return false
-    })
+    for row in axChildren(w) {
+        // row -> cell -> button
+        for c in axChildren(row) {
+            for btn in axChildren(c) where axStr(btn, kAXRoleAttribute) == "AXButton" {
+                let id = axStr(btn, kAXIdentifierAttribute)
+                guard id.hasPrefix(C.convPrefix), !seen.contains(id) else { continue }
+                seen.insert(id)
+                var t = axStr(btn, kAXDescriptionAttribute)
+                t = t.replacingOccurrences(of: ", In progress", with: "")
+                     .replacingOccurrences(of: ", Ready", with: "")
+                     .trimmingCharacters(in: .whitespacesAndNewlines)
+                out.append((id, t))
+            }
+        }
+    }
     return out
 }
 
@@ -316,6 +330,78 @@ func switchConversation(_ query: String) -> Bool {
     _ = press(btn)
     usleep(1_500_000)
     return true
+}
+
+/// 通过侧栏右键菜单删除会话。
+///
+/// 实测限制：Delete 菜单项的 AXPress/AXPick 会返回 success 但不触发动作，
+/// 只有真实鼠标点击才可靠，而菜单项在 AX 中的 frame 是无效坐标 (0,1080,0,0)。
+/// 因此本函数只能尝试一次，并在失败时给出明确指引，不做无意义的重试。
+@discardableResult
+func deleteConversation(_ query: String, skipConfirm: Bool) -> (ok: Bool, error: String?) {
+    guard let target = matchConversation(query) else {
+        return (false, "conversation not found: \(query)")
+    }
+    guard let sb = axSidebar(),
+          let btn = findFirst(sb, depth: 0, { axStr($0, kAXIdentifierAttribute) == target.id }) else {
+        return (false, "sidebar button not found for \(target.title)")
+    }
+
+    _ = AXUIElementPerformAction(btn, "AXShowMenu" as CFString)
+
+    // 菜单挂在 app 根，存活很短，密集轮询
+    var del: AXUIElement?
+    var seen: [String] = []
+    for _ in 0..<12 {
+        usleep(200_000)
+        let items = findAll(axApp, depth: 0, { el in axStr(el, kAXRoleAttribute) == "AXMenuItem" })
+        for m in items {
+            let t = axStr(m, kAXTitleAttribute)
+            if !t.isEmpty && !seen.contains(t) { seen.append(t) }
+            if t == "Delete" && del == nil { del = m }
+        }
+        if del != nil { break }
+    }
+    guard let item = del else {
+        dismissMenus()
+        return (false, "Delete menu item not found (saw: \(seen.prefix(20).joined(separator: ", ")))")
+    }
+
+    // 两种动作都试（历史上偶发生效）
+    _ = AXUIElementPerformAction(item, "AXPick" as CFString)
+    usleep(120_000)
+    _ = AXUIElementPerformAction(item, kAXPressAction as CFString)
+    usleep(1_200_000)
+
+    // 若有二次确认框，尝试点掉（按钮在 app 级，identifier 形如 action-button-N）
+    if !skipConfirm {
+        if let cb = findBounded(axApp, 0, 25, 2000, { el in
+            axStr(el, kAXRoleAttribute) == "AXButton" && axStr(el, kAXDescriptionAttribute) == "Delete"
+        }) {
+            _ = AXUIElementPerformAction(cb, kAXPressAction as CFString)
+            usleep(1_500_000)
+        }
+    }
+
+    // 回读验证
+    usleep(1_000_000)
+    guard let sb2 = axSidebar() else { return (false, "sidebar gone") }
+    let still = findFirst(sb2, depth: 0, { axStr($0, kAXIdentifierAttribute) == target.id }) != nil
+    if still {
+        dismissMenus()
+        return (false, "delete did not take effect. Gemini's Delete menu item does not respond to AX actions; delete manually from the sidebar (right-click → Delete).")
+    }
+    return (true, nil)
+}
+
+/// 关闭所有打开的菜单/弹窗
+func dismissMenus() {
+    guard let w = axWindow() else { return }
+    for m in findAll(w, depth: 0, { axStr($0, kAXRoleAttribute) == "AXMenu" }) {
+        _ = AXUIElementPerformAction(m, "AXCancel" as CFString)
+        usleep(250_000)
+    }
+    dismissPopovers()
 }
 
 // MARK: - 模式 / 模型 / 思考强度
@@ -367,8 +453,11 @@ func setModel(_ query: String) -> Bool {
     let q = query.lowercased()
     guard let m = byID(C.modelSelector) else { return false }
     let before = axStr(m, kAXDescriptionAttribute)
-    // 已经是目标模型则直接成功
-    if before.lowercased().contains(q) { return true }
+    // 已经是目标模型则直接成功（也补记映射）
+    if before.lowercased().contains(q) {
+        saveConvModel(convID: currentConvID(), model: before)
+        return true
+    }
     guard let pop = openAndWaitPopover() else { return false }
     let buttons = popoverButtons(pop).filter { el in
         let d = axStr(el, kAXDescriptionAttribute)
@@ -384,7 +473,9 @@ func setModel(_ query: String) -> Bool {
     // AXPress 返回值不可信，回读模型名判断
     guard let m2 = byID(C.modelSelector) else { return false }
     let after = axStr(m2, kAXDescriptionAttribute)
-    return !after.isEmpty && after != before
+    let ok = !after.isEmpty && after != before
+    if ok { saveConvModel(convID: currentConvID(), model: after) }
+    return ok
 }
 
 /// 思考强度：模型 popover -> "Thinking level" -> 二级 popover
@@ -502,6 +593,272 @@ func waitIdle(timeout: Double = 300) -> Bool {
     return false
 }
 
+// MARK: - 完成通知
+
+/// 通过 gemini-net-bridge 的 agent 消息总线通知调用方（如果 bridge 在跑）。
+/// 这样沙箱里的 agent 可以 bus_recv 收到结果，而不必轮询。
+func notifyViaBus(agent: String, summary: String, convTitle: String) -> Bool {
+    let bridge = "/tmp/gemini_bridge/bin/gemini-bridge"
+    guard FileManager.default.isExecutableFile(atPath: bridge) else { return false }
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: bridge)
+    p.arguments = [
+        "bus", "send",
+        "--to", agent,
+        "--from", "gemini-ax",
+        "--prompt", "[gemini-ax] \(convTitle)\n\(summary)"
+    ]
+    let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
+    do { try p.run() } catch { return false }
+    p.waitUntilExit()
+    return p.terminationStatus == 0
+}
+
+/// 发 macOS 本地通知（终端等场景下更直观）
+func notifyMacOS(title: String, body: String) {
+    let src = """
+    display notification "\(body.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\""))" with title "\(title.replacingOccurrences(of: "\"", with: "\\\""))"
+    """
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    p.arguments = ["-e", src]
+    try? p.run(); p.waitUntilExit()
+}
+
+// MARK: - 会话 ↔ 模型映射
+
+/// 持久化每个会话用过的模型：~/.config/gemini-ax/conv_models.json
+/// 用途：list 时标注模型；ask 时判断是否需要切换。
+func convModelPath() -> String {
+    NSHomeDirectory() + "/.config/gemini-ax/conv_models.json"
+}
+
+func loadConvModels() -> [String: String] {
+    guard let d = try? Data(contentsOf: URL(fileURLWithPath: convModelPath())),
+          let m = try? JSONDecoder().decode([String: String].self, from: d) else { return [:] }
+    return m
+}
+
+func saveConvModel(convID: String, model: String) {
+    guard !convID.isEmpty, !model.isEmpty else { return }
+    var m = loadConvModels()
+    // 只存短名（Neon / Carbon ...），去掉 ", Choose model" 尾巴
+    let short = model.split(separator: ",").first.map(String.init)?
+        .trimmingCharacters(in: .whitespaces) ?? model
+    if m[convID] == short { return }
+    m[convID] = short
+    let dir = NSHomeDirectory() + "/.config/gemini-ax"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    if let d = try? JSONEncoder().encode(m) {
+        try? d.write(to: URL(fileURLWithPath: convModelPath()), options: .atomic)
+    }
+}
+
+/// 当前会话的 identifier（用于映射键）
+func currentConvID() -> String {
+    guard let sb = axSidebar() else { return "" }
+    // 侧栏里标记为当前的那一项：AXSelected 或 title 匹配
+    if let sel = findFirst(sb, depth: 0, { el in
+        axStr(el, kAXIdentifierAttribute).hasPrefix(C.convPrefix)
+            && (axAttr(el, "AXSelected") as? NSNumber)?.boolValue == true
+    }) {
+        return axStr(sel, kAXIdentifierAttribute)
+    }
+    // 回退：用窗口标题反查
+    let title = axWindow().map { axStr($0, kAXTitleAttribute) } ?? ""
+    let name = title.replacingOccurrences(of: "Gemini – ", with: "")
+    return listConversations().first { $0.title == name }?.id ?? ""
+}
+
+// MARK: - 定时任务
+
+/// 任务存储：~/.config/gemini-ax/schedule.json
+struct ScheduledTask: Codable {
+    var id: String
+    var conv: String?          // 目标会话；nil 表示当前会话
+    var text: String
+    var everySec: Double       // 周期；<=0 表示一次性
+    var mode: String?          // 发送前切换模式
+    var timeout: Double
+    var enabled: Bool
+    var lastRun: Double        // unix ts，0 表示从未跑过
+    var nextRun: Double        // 下次应触发时间
+    var lastResult: String?    // 最近一次结果摘要（前 200 字）
+}
+
+func scheduleDir() -> String {
+    let home = NSHomeDirectory()
+    return home + "/.config/gemini-ax"
+}
+
+func schedulePath() -> String { scheduleDir() + "/schedule.json" }
+
+func loadSchedule() -> [ScheduledTask] {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: schedulePath())),
+          let tasks = try? JSONDecoder().decode([ScheduledTask].self, from: data) else { return [] }
+    return tasks
+}
+
+func saveSchedule(_ tasks: [ScheduledTask]) {
+    try? FileManager.default.createDirectory(atPath: scheduleDir(), withIntermediateDirectories: true)
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    if let data = try? enc.encode(tasks) {
+        try? data.write(to: URL(fileURLWithPath: schedulePath()), options: .atomic)
+    }
+}
+
+func nowTs() -> Double { Date().timeIntervalSince1970 }
+
+/// tick：执行所有到期任务。由 launchd 定时调用，也可手动跑。
+func runTick(dryRun: Bool) -> Int {
+    var tasks = loadSchedule()
+    let now = nowTs()
+    var due = 0
+    for i in tasks.indices {
+        guard tasks[i].enabled else { continue }
+        guard now >= tasks[i].nextRun else { continue }
+        due += 1
+        let t = tasks[i]
+        if dryRun {
+            print("DUE id=\(t.id) conv=\(t.conv ?? "<current>") text=\(t.text.prefix(40))")
+            continue
+        }
+        // 执行：等价于 ask
+        var ok = false
+        var summary = ""
+        if isGenerating() {
+            summary = "skipped: Gemini still generating"
+        } else {
+            if let c = t.conv {
+                if !switchConversation(c) {
+                    summary = "conv not found: \(c)"
+                } else if inject(t.text) && submit() {
+                    let done = waitIdle(timeout: t.timeout)
+                    let msgs = readVisible()
+                    ok = done
+                    summary = (done ? "ok" : "timeout") + ": " + msgs.suffix(2).joined(separator: " ")
+                    if summary.count > 200 { summary = String(summary.prefix(200)) }
+                } else {
+                    summary = "inject/submit failed"
+                }
+            } else if inject(t.text) && submit() {
+                let done = waitIdle(timeout: t.timeout)
+                ok = done
+                summary = done ? "ok" : "timeout"
+            } else {
+                summary = "inject/submit failed"
+            }
+        }
+        tasks[i].lastRun = nowTs()
+        tasks[i].lastResult = summary
+        if tasks[i].everySec > 0 {
+            tasks[i].nextRun = nowTs() + tasks[i].everySec
+        } else {
+            tasks[i].enabled = false        // 一次性任务执行后停用
+            tasks[i].nextRun = 0
+        }
+        tasks[i].lastResult = (ok ? "ok " : "") + summary
+        print("RAN id=\(t.id) result=\(summary.prefix(120))")
+    }
+    if !dryRun && due > 0 { saveSchedule(tasks) }
+    if due == 0 && !dryRun { print("no due tasks") }
+    return 0
+}
+
+/// 确保 launchd 已安装每 N 秒检查一次的 agent
+func ensureLaunchAgent(intervalSec: Int) -> String {
+    let home = NSHomeDirectory()
+    let bin = home + "/.local/bin/gemini-ax"
+    let plist = home + "/Library/LaunchAgents/com.local.gemini-ax-timer.plist"
+    let xml = """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0">
+    <dict>
+      <key>Label</key><string>com.local.gemini-ax-timer</string>
+      <key>ProgramArguments</key>
+      <array><string>\(bin)</string><string>tick</string></array>
+      <key>StartInterval</key><integer>\(intervalSec)</integer>
+      <key>RunAtLoad</key><false/>
+      <key>StandardOutPath</key><string>\(home)/.config/gemini-ax/tick.log</string>
+      <key>StandardErrorPath</key><string>\(home)/.config/gemini-ax/tick.log</string>
+    </dict>
+    </plist>
+    """
+    try? FileManager.default.createDirectory(atPath: home + "/.config/gemini-ax", withIntermediateDirectories: true)
+    try? xml.write(toFile: plist, atomically: true, encoding: .utf8)
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
+    p.arguments = ["bootstrap", "gui/\(getuid())", plist]
+    try? p.run(); p.waitUntilExit()
+    return plist
+}
+
+/// 读取当前会话的轮次数（来自 chat.turnNavigationScrubber 的 description，如 "Chat turn navigation, 3 turns"）
+func currentTurnCount() -> Int {
+    guard let w = axWindow(),
+          let sc = findBounded(w, 0, 30, 3000, { axStr($0, kAXIdentifierAttribute) == "chat.turnNavigationScrubber" })
+    else { return -1 }
+    let d = axStr(sc, kAXDescriptionAttribute)
+    let nums = d.split(separator: " ").compactMap { Int($0) }
+    return nums.first ?? -1
+}
+
+/// 从当前可见消息中扣掉注入前已有的文本，只留下本次新增部分。
+/// 视口可能滚动导致顺序变化，因此按「内容计数」对比而非位置。
+func diffNewMessages(baseline: [String], current: [String], prompt: String) -> [String] {
+    var counts: [String: Int] = [:]
+    for b in baseline { counts[b, default: 0] += 1 }
+    let promptTrim = prompt.trimmingCharacters(in: .whitespacesAndNewlines)
+    var out: [String] = []
+    for m in current {
+        if counts[m, default: 0] > 0 {
+            counts[m]! -= 1
+            continue
+        }
+        // 用户输入的回显也排除掉
+        let mt = m.trimmingCharacters(in: .whitespacesAndNewlines)
+        if mt == promptTrim || mt.hasPrefix(promptTrim.prefix(40)) { continue }
+        if mt.hasPrefix("Gemini is AI") { continue }
+        out.append(m)
+    }
+    return out
+}
+
+// MARK: - 时间解析
+
+func parseDuration(_ s: String) -> Double? {
+    let t = s.trimmingCharacters(in: .whitespaces).lowercased()
+    guard let last = t.last else { return nil }
+    let numPart = String(t.dropLast())
+    guard let v = Double(numPart) else { return nil }
+    switch last {
+    case "s": return v
+    case "m": return v * 60
+    case "h": return v * 3600
+    case "d": return v * 86400
+    default:
+        return Double(t)   // 纯数字按秒
+    }
+}
+
+/// 支持 HH:MM（今天该时刻，已过则明天）或 RFC3339
+func parseAt(_ s: String?) -> Double? {
+    guard let raw = s?.trimmingCharacters(in: .whitespaces), !raw.isEmpty else { return nil }
+    if let ts = ISO8601DateFormatter().date(from: raw) { return ts.timeIntervalSince1970 }
+    let parts = raw.split(separator: ":")
+    if parts.count == 2, let h = Int(parts[0]), let m = Int(parts[1]) {
+        let cal = Calendar.current
+        var comp = cal.dateComponents([.year, .month, .day], from: Date())
+        comp.hour = h; comp.minute = m; comp.second = 0
+        guard let target = cal.date(from: comp) else { return nil }
+        return target.timeIntervalSince1970 > nowTs() ? target.timeIntervalSince1970
+                                                       : target.addingTimeInterval(86400).timeIntervalSince1970
+    }
+    return nil
+}
+
 // MARK: - 参数解析
 
 struct Args {
@@ -518,6 +875,14 @@ struct Args {
     var timeout: Double = 300
     var submitFlag = true
     var json = false
+    var yes = false
+    var every: String?        // 定时器周期，如 30m / 2h / 1d / 60s
+    var id: String?           // 定时任务 id
+    var once: Bool = false    // 一次性定时（配合 --at 或 --in）
+    var at: String?           // 绝对时间 HH:MM 或 ISO8601
+    var dryRun = false
+    var notify: String?       // 通过 bridge bus 通知的 agent 名
+    var notifyMac = false     // 发送 macOS 通知
 }
 
 func parseArgs() -> Args {
@@ -543,6 +908,14 @@ func parseArgs() -> Args {
         case "--new": a.newChat = true
         case "--wait": a.wait = true
         case "--no-submit": a.submitFlag = false
+        case "-y", "--yes": a.yes = true
+        case "--every": a.every = val()
+        case "--id": a.id = val()
+        case "--once": a.once = true
+        case "--at": a.at = val()
+        case "--dry-run": a.dryRun = true
+        case "--notify": a.notify = val()
+        case "--notify-mac": a.notifyMac = true
         case "--json": a.json = true
         case "-h", "--help": usage()
         default:
@@ -568,6 +941,14 @@ func usage() -> Never {
       gemini-ax state                         当前状态（模式/模型/思考强度/是否生成中）
       gemini-ax switch --conv <标题|id>       切换会话
       gemini-ax read [--conv X] [--limit N]   读取转录区可见文本
+      gemini-ax delete --conv <标题|id> [-y]  删除会话（-y 跳过二次确认；已知不生效，见 README）
+
+    TIMERS
+      gemini-ax schedule --text "..." --every 30m [--conv X] [--mode task]
+      gemini-ax schedule --text "..." --once --at 09:30
+      gemini-ax schedule                    列出所有定时任务
+      gemini-ax unschedule --id <id>        删除定时任务
+      gemini-ax tick [--dry-run]            执行到期任务（launchd 每分钟调用）
       gemini-ax send --text <内容> [选项]     注入并发送
       gemini-ax ask  --text <内容> [选项]     发送 + 等待完成 + 返回回复
       gemini-ax new-chat [--mode task|chat]   新建会话
@@ -587,6 +968,8 @@ func usage() -> Never {
       --wait               发送后等待生成完成（ask 默认开启）
       --timeout <秒>       等待上限，默认 300
       --json               输出 JSON（默认即 JSON）
+      --notify <agent>     完成后通过 bridge bus 通知该 agent
+      --notify-mac         完成后发 macOS 本地通知
 
     MENTION
       在 --text 中直接写 @连接器名 即可触发 MCP 连接器，例如：
@@ -627,10 +1010,16 @@ out.action = args.sub
 switch args.sub {
 case "list":
     let convs = listConversations()
-    out.conversations = convs.map { ["id": $0.id, "title": $0.title] }
+    let known = loadConvModels()
+    out.conversations = convs.map { c in
+        var row = ["id": c.id, "title": c.title]
+        if let m = known[c.id] { row["model"] = m }
+        return row
+    }
     out.ok = true
 
 case "state":
+    out.convID = currentConvID()
     out.mode = currentMode()
     out.model = currentModel()
     out.thinking = currentThinking()
@@ -642,6 +1031,15 @@ case "switch":
     guard let q = args.conv else { fail(action: "switch", error: "missing --conv") }
     guard switchConversation(q) else { fail(action: "switch", error: "conversation not found: \(q)") }
     out.conversation = axWindow().map { axStr($0, kAXTitleAttribute) } ?? ""
+    out.ok = true
+
+case "delete":
+    guard let q = args.conv ?? args.text else {
+        fail(action: "delete", error: "missing --conv <标题|id>")
+    }
+    let r = deleteConversation(q, skipConfirm: args.yes)
+    if !r.ok { fail(action: "delete", error: r.error ?? "delete failed") }
+    out.conversation = q
     out.ok = true
 
 case "read":
@@ -690,6 +1088,50 @@ case "thinking":
     out.thinking = currentThinking()
     out.ok = true
 
+case "tick":
+    exit(Int32(runTick(dryRun: args.dryRun)))
+
+case "schedule":
+    // 列出 / 新增 / 删除
+    if args.text == nil && args.conv == nil {
+        let tasks = loadSchedule()
+        if tasks.isEmpty { print("[]"); exit(0) }
+        for t in tasks {
+            let next = t.nextRun > 0 ? ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: t.nextRun)) : "-"
+            print("[\(t.id)] enabled=\(t.enabled) every=\(Int(t.everySec))s next=\(next)")
+            print("    conv=\(t.conv ?? "<current>") text=\(t.text.prefix(60))")
+            if let r = t.lastResult { print("    last=\(r.prefix(80))") }
+        }
+        exit(0)
+    }
+    // 新增
+    guard let raw = args.text, !raw.isEmpty else { fail(action: "schedule", error: "missing --text") }
+    let everySec: Double
+    if args.once { everySec = 0 } else if let e = args.every { everySec = parseDuration(e) ?? 0 } else {
+        fail(action: "schedule", error: "need --every <30m|2h|1d> or --once")
+    }
+    if everySec <= 0 && !args.once { fail(action: "schedule", error: "invalid --every value") }
+    var tasks = loadSchedule()
+    let id = args.id ?? "t\(Int(nowTs()))"
+    let next = args.once ? (parseAt(args.at) ?? nowTs()) : (nowTs() + everySec)
+    tasks.append(ScheduledTask(id: id, conv: args.conv, text: raw, everySec: everySec,
+                               mode: args.mode, timeout: args.timeout, enabled: true,
+                               lastRun: 0, nextRun: next, lastResult: nil))
+    saveSchedule(tasks)
+    _ = ensureLaunchAgent(intervalSec: 60)
+    print("{\"ok\":true,\"id\":\"\(id)\",\"every_sec\":\(Int(everySec)),\"next_run\":\(next)}")
+    exit(0)
+
+case "unschedule":
+    guard let id = args.id ?? args.text else { fail(action: "unschedule", error: "missing --id") }
+    var tasks = loadSchedule()
+    let before = tasks.count
+    tasks.removeAll { $0.id == id }
+    if tasks.count == before { fail(action: "unschedule", error: "task not found: \(id)") }
+    saveSchedule(tasks)
+    print("{\"ok\":true,\"removed\":\(id),\"remaining\":\(tasks.count)}")
+    exit(0)
+
 case "send", "ask":
     let isAsk = args.sub == "ask"
     // 内容来源
@@ -720,8 +1162,23 @@ case "send", "ask":
         fail(action: args.sub, error: "still generating; wait or stop first")
     }
     if let m = args.mode { guard setMode(m) else { fail(action: args.sub, error: "failed to switch mode to \(m)") } }
-    if let m = args.model { guard setModel(m) else { fail(action: args.sub, error: "failed to set model \(m)") } }
+    if let m = args.model {
+        // 只在模型确实不同的时候才切（避免无谓的 popover 操作）
+        let cur = currentModel().lowercased()
+        if !cur.contains(m.lowercased()) {
+            guard setModel(m) else { fail(action: args.sub, error: "failed to set model \(m)") }
+        } else {
+            saveConvModel(convID: currentConvID(), model: currentModel())
+        }
+    } else {
+        // 没指定模型：记录当前会话实际使用的模型
+        saveConvModel(convID: currentConvID(), model: currentModel())
+    }
     if let t = args.thinking { guard setThinking(t) else { fail(action: args.sub, error: "failed to set thinking \(t)") } }
+
+    // 记录基线：视口文本 + 轮次数（用于提取本次新增的回复）
+    let baseline = readVisible()
+    let turnsBefore = currentTurnCount()
 
     // 注入
     guard inject(text) else { fail(action: args.sub, error: "failed to write composer (element not settable or app busy)") }
@@ -743,16 +1200,41 @@ case "send", "ask":
             usleep(1_500_000)
             msgs = readVisible()
         }
+        // 增量提取：扣掉注入前已存在的文本（可能因滚动而顺序变化，按内容匹配）
+        var fresh = diffNewMessages(baseline: baseline, current: msgs, prompt: text)
+        // 兜底：内容完全重复导致 diff 为空，但轮次确实增加了 —— 取最后一条非 prompt 文本
+        if fresh.isEmpty {
+            let turnsAfter = currentTurnCount()
+            if turnsBefore >= 0 && turnsAfter > turnsBefore {
+                let promptTrim = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let candidates = msgs.filter {
+                    let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return !t.isEmpty && t != promptTrim && !t.hasPrefix("Gemini is AI")
+                }
+                if let last = candidates.last { fresh = [last] }
+            }
+        }
+        out.messages = fresh
+        out.text = fresh.joined(separator: "\n")
         if !done {
-            out.messages = msgs
-            out.text = msgs.joined(separator: "\n")
             fail(action: args.sub, error: "timeout waiting for completion; partial output captured")
         }
-        out.messages = msgs
-        out.text = msgs.joined(separator: "\n")
-        if msgs.isEmpty { out.error = "no visible transcript text (virtualized viewport may have scrolled)" }
+        if fresh.isEmpty { out.error = "no new visible transcript text (virtualized viewport may have scrolled)" }
     }
     out.conversation = axWindow().map { axStr($0, kAXTitleAttribute) } ?? ""
+
+    // 完成通知
+    if let agent = args.notify {
+        let title = (out.conversation ?? "").replacingOccurrences(of: "Gemini – ", with: "")
+        let body = (out.text ?? "").prefix(500).description
+        _ = notifyViaBus(agent: agent, summary: body.isEmpty ? "(no text)" : body, convTitle: title)
+    }
+    if args.notifyMac {
+        let title = "Gemini 已完成"
+        let body = String((out.text ?? "").prefix(200))
+        notifyMacOS(title: title, body: body.isEmpty ? (out.conversation ?? "") : body)
+    }
+
     out.ok = true
 
 default:

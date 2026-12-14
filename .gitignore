@@ -1,4 +1,5 @@
 probe/axprobe
 cli/gemini-ax
+mcp/gemini-ax-mcp
 *.o
 .DS_Store

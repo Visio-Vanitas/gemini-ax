@@ -604,3 +604,49 @@ exec /path/to/your-mcp-binary <args...>
 - `ZCOMMAND` 带参数（如 `/path/bin mcp --queue /tmp/x`）实测也能工作，
   Gemini 会按 shell 解析；但包装脚本更稳妥。
 - `ZSUPPORTEDOPERATIONSDATA` 是注册时探测到的工具清单快照，可用于确认 server 是否真的启动成功。
+
+---
+
+## 11. 为什么不能注入二进制（结论：不可行）
+
+> 实测于 2026-12-15。供后来者省去重复调研。
+
+### 11.1 探测结果
+
+```
+$ codesign -dvv /Applications/Gemini.app
+Identifier=com.google.GeminiMacOS
+Authority=Developer ID Application: Google LLC (EQHXZ8M8AV)
+flags=0x10000(runtime)          ← hardened runtime 已启用
+
+$ codesign -d --entitlements - /Applications/Gemini.app
+（无 com.apple.security.get-task-allow，无 disable-library-validation）
+
+$ csrutil status
+System Integrity Protection status: enabled
+
+$ task_for_pid(pid, ...) → 5 (KERN_PROTECTION_FAILURE)
+```
+
+### 11.2 结论
+
+| 通道 | 可用 | 原因 |
+|---|---|---|
+| AXUIElement | ✅ | 辅助功能是官方通道，无需签名越权 |
+| AppleScript / AppleEvents | ✅ | 应用声明了 `com.apple.security.automation.apple-events` |
+| **Dylib 注入 (DYLD_INSERT_LIBRARIES)** | ❌ | hardened runtime + library validation |
+| **task_for_pid / Mach 注入** | ❌ | SIP + 无 get-task-allow，内核直接拒绝 |
+| **Frida / LLDB attach** | ❌ | 同上，attach 会被拒 |
+
+要让注入可行，必须：关闭 SIP → 剥掉签名 → 重新签名（或加 get-task-allow）。
+代价是破坏 Google 的代码签名，导致自动更新失效、Gatekeeper 报错、
+以及放弃系统完整性保护。**对日常使用不划算，不推荐。**
+
+### 11.3 如果确实需要更深的控制
+
+优先级排序：
+
+1. **AX 层**（当前方案）——已覆盖输入、发送、模型、模式、会话管理
+2. **MCP 层**（`/tmp/gemini_bridge`）——让 Gemini 反过来调用本机工具，能力互补
+3. **网络层**——`Gemini-API` 类项目直接走 Web 协议，完全绕开客户端
+4. 注入层——不要做
