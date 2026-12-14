@@ -371,3 +371,236 @@ let bd = try url.bookmarkData(options: [.withSecurityScope],
 | 日期 | 版本 | 变更 |
 |---|---|---|
 | 2026-12-14 | 1.153.4.1690 | 首次完整探测，104 个控件 |
+
+---
+
+## 9. 自定义 MCP 连接器注册（实测流程）
+
+> 补充于 2026-12-14，用于把 `/tmp/gemini_bridge` 这类本地 MCP server 接进 Gemini。
+
+### 9.1 入口
+
+`Customise → Connectors`，页面右上角有 **`+ Custom`** 按钮（identifier `tab_stop_Custom` 是分类，不是它）。
+
+点击后弹出表单，有两个 tab：
+
+- `#custom_mcp_server_config_tab` → **Local MCP**
+- `#custom_mcp_app_link_tab` → **Cloud MCP**
+
+### 9.2 Local MCP 表单字段（全部实测）
+
+| 控件 | identifier | 可写 |
+|---|---|---|
+| Name | `custom_mcp_local_name_text_field` | ✅ |
+| Description | `custom_mcp_local_description_text_field` | ✅ |
+| Command | `custom_mcp_local_command_text_field` | ✅ |
+| 允许完全文件访问 | `custom_mcp_allow_full_file_access_toggle` | AXPress 切换 |
+| 取消 | `custom_mcp_url_cancel_button` | — |
+| 下一步 | `custom_mcp_url_next_button` | — |
+
+第二页（确认页）：
+
+| 控件 | identifier |
+|---|---|
+| 风险确认复选框 | `custom_mcp_local_consent_checkbox` |
+| 取消 | `custom_mcp_local_consent_cancel_button` |
+| **连接** | `custom_mcp_local_consent_allow_button` |
+
+### 9.3 关键陷阱：`AXValue` 写入对 React 表单无效
+
+**实测**：用 `AXUIElementSetAttributeValue(field, kAXValue, text)` 写入后，字段显示正确、`Next` 按钮 enabled，但点击 Next **静默失败**（界面不前进、无报错）。
+
+原因：这是 React 受控组件，`AXValue` 写入不触发 `onChange`，内部 state 仍为空，校验不通过。
+
+**正确做法**：聚焦字段 → `Cmd+A` → `Delete` → 用 `CGEvent.keyboardSetUnicodeString` 逐字输入真实按键。
+
+```swift
+AXUIElementSetAttributeValue(field, kAXFocusedAttribute as CFString, kCFBooleanTrue)
+// Cmd+A, Delete
+// 然后逐个字符 CGEvent(keyboardEventSource:virtualKey:0).keyboardSetUnicodeString(...)
+```
+
+### 9.4 已知问题：Command 字段不支持参数
+
+表单只有**一个** Command 文本框，没有单独的 arguments 输入框。实测把
+`/tmp/gemini_bridge/bin/gemini-bridge mcp --queue /tmp/gemini_bridge` 整个填进去后：
+
+注册结果（`custom-local-mcp-servers.store`）：
+
+```
+ZCOMMAND   = "/tmp/gemini_bridge/bin/gemini-bridge mcp --queue /tmp/gemini_bridge"
+ZARGUMENTS = <空 NSArray>
+```
+
+即参数被并入命令字符串、`ZARGUMENTS` 为空。Gemini 实测回复「MCP 不可用」，可用工具只有
+`google:search` / `image_agent:fetch_images` / `personal_context:retrieve_personal_data`。
+
+**推测**：Gemini 直接 spawn `ZCOMMAND`（不经 shell），带空格会失败。
+
+**绕法**：写一个无参数包装脚本，UI 里只填脚本路径：
+
+```sh
+#!/bin/sh
+exec /tmp/gemini_bridge/bin/gemini-bridge mcp --queue /tmp/gemini_bridge
+```
+
+### 9.5 注册后的存储结构
+
+`~/Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store`
+（Core Data / SQLite）
+
+```
+ZPERSISTENTCUSTOMLOCALMCPSERVER
+  ZID, ZNAME, ZCOMMAND, ZARGUMENTS(NSKeyedArchiver NSArray),
+  ZENVIRONMENTVARIABLES(JSON bytes '{}'), ZSANDBOXCONFIGDATA(JSON), ZISBUNDLED
+```
+
+自定义条目的 `ZSANDBOXCONFIGDATA`（勾选 full file access 后）：
+
+```json
+{"allowAllFileWrites":true,"allowNetwork":true,
+ "allowAllFileReads":true,"allowAllFileExecutes":true}
+```
+
+### 9.6 后台执行限制（重要）
+
+**实测**：Gemini 不在前台时，`Customise` 等导航按钮的 `AXPress` 返回
+`kAXErrorCannotComplete (-25205)`，连续重试 5 次（指数退避）仍失败。
+用 `CGEvent` 鼠标事件 `postToPid` 指向按钮坐标**同样无效**。
+
+结论：**页面导航类操作需要 Gemini 处于前台**。而输入框写值、`send_button` 按压、
+会话切换在后台均正常。做自动化时应把「导航」与「输入」分开处理。
+
+### 9.7 实战要点补充（2026-12-14 第二轮）
+
+**AXWindows 可能返回空数组，但 kAXMainWindow 正常**
+
+实测状态：
+```
+AXWindows:      0        ← 空
+AXChildren:     1        ← 只有 AXMenuBar
+kAXMainWindow:  "Gemini – <会话标题>"   ← 唯一可靠的根
+kAXFocusedWindow: 时有时无
+```
+
+正确取根顺序应改为：
+```swift
+if let w = axAttr(appEl, kAXMainWindowAttribute) as! AXUIElement? { return [w] }
+if let wins = axAttr(appEl, kAXWindowsAttribute) as? [AXUIElement], !wins.isEmpty { return wins }
+if let f = axAttr(appEl, kAXFocusedWindowAttribute) as! AXUIElement? { return [f] }
+return axChildren(appEl)
+```
+
+**AXPress 返回值不可信**
+
+实测多次出现：
+- 返回 `-25205` (`kAXErrorCannotComplete`)，但界面**实际已经切换成功**
+- 返回 `0` (success)，但界面**完全没有变化**
+
+结论：**不能用 AXError 判断操作是否生效**。必须在 press 后重新读取界面状态来验证（例如检查目标页面的 heading 是否存在）。
+
+**自定义 MCP 表单的 React 状态陷阱**
+
+即使 `AXValue` 显示正确、Next 按钮 `enabled=true`，点击 Next 也可能静默失败。因为 React 内部 state 仍为空。
+
+判断表单是否"真的填好"的唯一可靠方法：**点击 Next 后检查是否出现第二页的 consent checkbox**（`custom_mcp_local_consent_checkbox`）。如果没出现，说明填写无效，必须用真实按键重填。
+
+**页面级导航需要前台**
+
+实测汇总：
+
+| 操作 | 后台可用 | 需前台 |
+|---|---|---|
+| 输入框写值 (AXValue) | ✅ | |
+| send_button / AXPress 发送 | ✅ | |
+| 会话切换 (sidebar.conversation.*) | ✅ | |
+| Customise 页面切换 | | ⚠️ 不稳定 |
+| `+ Custom` 打开表单 | | ⚠️ 不稳定 |
+| 表单填写（真实按键） | | ✅ 需要 |
+
+---
+
+## 10. 无焦点注入 + MCP 连接器：完整可用方案（2026-12-15 验证）
+
+> 本节是最终结论，前面 9.x 的探索过程可跳过。
+
+### 10.1 结论：三个能力全部打通
+
+| 能力 | 做法 | 是否抢焦点 |
+|---|---|---|
+| 注入任意文本 | `AXUIElementSetAttributeValue(composer, kAXValue, text)` | ❌ 不抢 |
+| 触发 @ 提及连接器 | **直接把 `@<连接器名>` 写进 AXValue** | ❌ 不抢 |
+| 发送 | `AXPerformAction(send_button, AXPress)` | ❌ 不抢 |
+
+实测环境：Gemini 全程在后台，前台始终是另一个全屏游戏。
+
+### 10.2 关键突破：@ mention 不需要走菜单
+
+**反直觉但已验证**：把 `@Gemini Net Bridge 请调用 bridge_exec 执行 ls <path>` 作为**纯文本**
+一次性写入 `AXValue`，Gemini 会自行解析 `@` 提及并加载对应 MCP server。
+
+日志证据：
+```
+[StdioMCPClient] Spawned sandboxed MCP server (pid 15403)
+[McpTools] Started and cached MCP client for '...' in chat '...'
+[ClientTools] Executing function call (1/1):
+              custom_local_mcp__gemini-5d4494:bridge_exec
+[RemoteControl] Sent tool result
+```
+
+回复中正确返回了目标目录的真实内容。
+
+**误区**：先输入 `@` 触发菜单再点选、然后用 AXValue 覆盖文本 —— 这会把 mention
+token 冲掉，导致 `mentionedBundledServerIDs` 为空、MCP 不加载。
+**正确做法**：一次写入完整字符串，不碰菜单。
+
+### 10.3 注册一个本地 MCP 连接器（走官方 UI）
+
+前置：写一个无参数包装脚本（表单的 Command 只有一个输入框，不支持 args 数组）：
+
+```sh
+#!/bin/sh
+exec /path/to/your-mcp-binary <args...>
+```
+
+步骤（identifier 见 §9.2）：
+
+1. `Customise → Connectors → + Custom`（`#tab_stop_Custom`）
+2. 选 `Local MCP`（`#custom_mcp_server_config_tab`）
+3. 填 Name / Description / Command
+4. 勾选 `Allow full file access`（`#custom_mcp_allow_full_file_access_toggle`）
+   → 落库为 `ZSANDBOXCONFIGDATA = {"allowAllFileReads":true,"allowAllFileWrites":true,
+     "allowAllFileExecutes":true,"allowNetwork":true}`
+5. `Next`（`#custom_mcp_url_next_button`）
+6. 勾选风险确认（`#custom_mcp_local_consent_checkbox`）
+7. `Connect`（`#custom_mcp_local_consent_allow_button`）
+
+成功后 `Installed`/`Custom apps` 区域会出现该条目。
+
+### 10.4 表单填写必须用真实按键
+
+`AXValue` 写入后界面显示正确、Next 按钮 enabled，但点 Next 会静默失败——React 受控组件
+不响应 AXValue 导致的 onChange。必须：
+
+```
+聚焦字段 → Cmd+A → Delete → CGEvent.keyboardSetUnicodeString 逐字输入
+```
+
+**验证方法**：点 Next 后检查是否出现 `custom_mcp_local_consent_checkbox`。没出现就是没填进去。
+
+> 注意：这条只适用于**注册表单**。问答 composer 用 AXValue 完全没问题（见 10.2），
+> 因为 composer 的输入路径不同。
+
+### 10.5 存储与清理
+
+```
+~/Library/Application Support/com.google.GeminiMacOS/Data/custom-local-mcp-servers.store
+  ZPERSISTENTCUSTOMLOCALMCPSERVER
+    ZID / ZNAME / ZCOMMAND / ZARGUMENTS(NSKeyedArchiver) / ZISBUNDLED
+    ZSANDBOXCONFIGDATA (JSON) / ZSUPPORTEDOPERATIONSDATA (工具清单 JSON)
+```
+
+- 重复注册会产生多条同名记录，靠 UI 的 `Remove all` 或 `...` 菜单清理最安全。
+- `ZCOMMAND` 带参数（如 `/path/bin mcp --queue /tmp/x`）实测也能工作，
+  Gemini 会按 shell 解析；但包装脚本更稳妥。
+- `ZSUPPORTEDOPERATIONSDATA` 是注册时探测到的工具清单快照，可用于确认 server 是否真的启动成功。
