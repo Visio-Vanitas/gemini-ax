@@ -1,64 +1,120 @@
 # gemini-ax
 
-macOS 上 Google Gemini 桌面客户端（`com.google.GeminiMacOS`）的 Accessibility（AX）探查工具与控件参考。
+无焦点驱动 macOS Google Gemini 桌面客户端的命令行工具与 AX 控件参考。
 
-## 为什么存在
+**Gemini 全程可以留在后台，你在别的窗口工作。**
 
-Gemini 桌面端没有 AppleScript 字典、没有本地 HTTP 端口、没有可用的 deep link 参数注入。
-唯一可行的程序化控制通道是 **macOS Accessibility API**。
+## 为什么
 
-本项目提供：
-1. `probe/axprobe` —— 独立 Swift CLI，可导出完整 AX 树、所有可交互控件、单个元素全属性、菜单弹窗内容。
-2. `docs/CONTROLS.md` —— 人工整理的控件参考，含每个控件的 role / identifier / description / 动作 / 可写性。
-3. `docs/controls.json` —— 机器可读的完整控件快照。
+Gemini 桌面端没有 AppleScript 字典、没有本地 HTTP 端口、deep link 不支持注入文本。
+唯一可行的程序化通道是 macOS Accessibility（AXUIElement）。
 
-## 核心结论（先读这个）
+本项目把它封装成一个稳定的 CLI，并记录完整的控件契约与踩坑经验。
 
-- **全程可以不抢焦点**：`AXUIElementSetAttributeValue` 和 `AXPerformAction` 都不会改变前台应用。
-- **必须设 `AXUIElementSetMessagingTimeout`**：否则大树上会静默丢子树（实测 68 个会话变 0 个）。
-- **`AXEnabled` 在 `AXTextArea` 上不可信**：要用 `AXUIElementIsAttributeSettable(AXValue)` 判断可写性。
-- **转录区是虚拟化的**：只能读到视口内节点，不是完整历史。
-- **模型对自身权限的自我报告不可信**：见 `docs/CONTROLS.md` §5.3。
-
-## 快速开始
+## 安装
 
 ```bash
-cd probe
-swiftc -O axprobe.swift -o axprobe
-
-./axprobe state                              # 环境摘要
-./axprobe controls                           # 所有可交互控件
-./axprobe tree --depth 6                     # AX 树
-./axprobe dump "#send_button"                # 单元素全属性
-./axprobe popover "#tab_stop_model_selector" # 展开菜单看选项
+make install            # 编译并安装到 ~/.local/bin/gemini-ax
+# 或
+make build-cli          # 只编译，产出 cli/gemini-ax
 ```
 
-需要终端在「系统设置 → 隐私与安全性 → 辅助功能」中被授权。
+需要在「系统设置 → 隐私与安全性 → 辅助功能」中授权**调用方**（终端 / iTerm2）。
+注意：授权的是发起调用的进程，不是 Gemini。
 
-## 关键控件速查
+## 用法
 
-| 用途 | 定位方式 |
+```bash
+gemini-ax state                          # 当前模式/模型/思考强度/是否生成中
+gemini-ax list                           # 列出侧栏会话
+gemini-ax switch --conv "标题或id"       # 切换会话
+gemini-ax read [--limit N]               # 读取转录区可见文本
+
+gemini-ax new-chat [--mode task]         # 新建会话（可同时切 Task 模式）
+gemini-ax mode task|chat                 # 切换 Chat/Task
+gemini-ax model auto|hydrogen|neon|carbon
+gemini-ax thinking low|medium|high
+
+gemini-ax send --text "..." [选项]       # 注入并发送
+gemini-ax ask  --text "..." [选项]       # 发送 + 等待完成 + 返回回复
+```
+
+### send / ask 选项
+
+| 选项 | 说明 |
 |---|---|
-| 输入框 | `AXTextArea`，description ∈ {`Ask Gemini`, `What's next?`, `Assign a task`} |
-| 发送 | `AXButton#send_button`（输入非空时出现，需等 enabled） |
-| 停止/判定生成中 | `AXButton#stop_button` 是否存在 |
-| 切换会话 | `AXButton#sidebar.conversation.c_<hash>` |
-| Chat/Task 模式 | `AXButton#chat-input-mode-ask` / `#chat-input-mode-assign`（看哪个有 `AXSelected`） |
-| 模型 | `AXButton#tab_stop_model_selector` → popover |
-| 思考强度 | 模型 popover 内的 `Thinking level` → 二级 popover |
+| `--text <内容>` | 要发送的文本 |
+| `--file <路径>` | 从文件读取（替代 --text，适合长提示词） |
+| `--conv <标题\|id>` | 目标会话 |
+| `--mode task\|chat` | 发送前先切模式 |
+| `--model <关键词>` | 发送前先选模型 |
+| `--thinking <级别>` | 发送前先设思考强度 |
+| `--new` | 发送前先新建会话 |
+| `--no-submit` | 只注入不发送（用于预览/调试） |
+| `--wait` | 发送后等待生成完成（`ask` 默认开启） |
+| `--timeout <秒>` | 等待上限，默认 300 |
 
-## 目录结构
+输出统一为单行 JSON：
+
+```json
+{"ok":true,"action":"ask","conversation":"Gemini – ...","text":"...","elapsed_sec":29.31}
+```
+
+## 调用 MCP 连接器（让 Gemini 真正干活）
+
+如果注册了本地 MCP 连接器（见 `docs/CONTROLS.md` §10.3），在文本里写 `@连接器名` 即可：
+
+```bash
+gemini-ax ask --new --mode task \
+  --text "@Gemini Net Bridge 用 bridge_exec 执行 ls ~/Projects 并返回输出"
+```
+
+**关键**：`@` 提及可以直接作为纯文本写进输入框，Gemini 会自行解析并加载对应 MCP server，
+不需要先输 `@` 等菜单弹出再点选（那样反而会丢失 mention token）。
+
+## 设计要点
+
+1. **全程不抢焦点**：只用 `AXUIElementSetAttributeValue` / `AXPerformAction`，从不调用 `activate()`。
+2. **返回值不可信**：`AXPress` 可能报 `-25205` 却已成功，也可能报 `0` 却没做事。所有操作都回读状态验证。
+3. **分区域查找**：窗口是 `AXSplitGroup` → `[侧栏, 分隔条, 主内容]`。
+   侧栏 85 个会话行会让全树遍历从 0.1s 涨到 29s，因此主内容区的查找一律跳过侧栏。
+4. **有界遍历**：主内容是 WKWebView，个别节点会让 AX 调用长时间阻塞，遍历必须设深度与节点上限。
+5. **必须设 messaging timeout**：否则大树上会静默丢子树（实测 68 个会话变 0 个）。
+
+## 已知限制
+
+| 限制 | 说明 |
+|---|---|
+| 转录区虚拟化 | `read` 只返回视口内节点，不是完整历史 |
+| 思考强度条件显示 | 只有部分模型变体暴露 `Thinking level` 选项；否则返回明确错误 |
+| 模式切换器 | 已有会话中可能不渲染 Chat/Task 切换器；`new-chat --mode task` 最可靠 |
+| 长时运行退化 | Gemini 运行数天后 AX 响应会显著变慢，重启可恢复（实测 controls 从 1.8s 退化到 >90s） |
+| 推理与正文混杂 | 二者同为 `AXStaticText`，需启发式区分 |
+
+## 目录
 
 ```
 gemini-ax/
+├── cli/gemini-ax.swift      # CLI 源码
+├── probe/axprobe.swift      # 控件探查器
 ├── docs/
-│   ├── CONTROLS.md      # 控件参考（主要文档）
-│   └── controls.json    # 机器可读快照
-└── probe/
-    └── axprobe.swift    # 探查器源码
+│   ├── CONTROLS.md          # 控件契约与全部踩坑记录
+│   └── controls.json        # 机器可读控件快照
+└── Makefile
+```
+
+## 探查器
+
+```bash
+make build-probe
+./probe/axprobe state                    # 环境摘要
+./probe/axprobe controls                 # 所有可交互控件
+./probe/axprobe tree --depth 8           # AX 树
+./probe/axprobe dump "#send_button"      # 单元素全属性
+./probe/axprobe popover "#tab_stop_model_selector"
 ```
 
 ## 版本
 
-针对 Gemini 1.153.4.1690 / macOS 27.2.0 实测。
-UI 改版后请重新运行 `./axprobe controls` 并更新 `docs/CONTROLS.md`。
+针对 Gemini 1.153.4.1690 / macOS 27.2.0 实测。UI 改版后请重新运行
+`make controls && make json` 并更新 `docs/CONTROLS.md`。

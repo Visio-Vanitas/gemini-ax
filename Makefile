@@ -1,16 +1,34 @@
-BIN := probe/axprobe
+BIN      := probe/axprobe
+CLI      := cli/gemini-ax
+PREFIX   ?= $(HOME)/.local/bin
 
-.PHONY: build clean controls json
+.PHONY: build build-probe build-cli install clean controls json test
 
-build:
+build: build-probe build-cli
+
+build-probe:
 	cd probe && swiftc -O axprobe.swift -o axprobe
 
-controls: build
+build-cli:
+	cd cli && swiftc -O gemini-ax.swift -o gemini-ax
+
+install: build-cli
+	@mkdir -p $(PREFIX)
+	cp $(CLI) $(PREFIX)/gemini-ax
+	@echo "installed: $(PREFIX)/gemini-ax"
+
+controls: build-probe
 	./$(BIN) controls
 
-json: build
+json: build-probe
 	./$(BIN) controls --json > docs/controls.json
 	@echo "wrote docs/controls.json"
 
+test: build-cli
+	@echo "--- state ---"
+	./$(CLI) state
+	@echo "--- list (count) ---"
+	./$(CLI) list | python3 -c 'import sys,json;d=json.load(sys.stdin);print(len(d["conversations"]),"conversations")'
+
 clean:
-	rm -f $(BIN)
+	rm -f $(BIN) $(CLI)
