@@ -160,5 +160,11 @@ make build-probe
 
 ## 版本
 
-针对 Gemini 1.153.4.1690 / macOS 27.2.0 实测。UI 改版后请重新运行
+当前 **v0.1.0**。针对 Gemini 1.153.4.1690 / macOS 27.2.0 实测。UI 改版后请重新运行
 `make controls && make json` 并更新 `docs/CONTROLS.md`。
+
+### 待办（v0.2）
+
+- 会话删除（Delete 菜单项不响应 AX 动作，需另找通道）
+- 思考强度在部分模型上不显示选项
+- 转录区虚拟化：考虑用滚动 + 差量补齐历史
