@@ -299,3 +299,28 @@ Gemini 的模型选择是**按会话独立保存**的（切换会话后模型会
 
 `ask --model X` 的语义是：**只有当前模型与 X 不同时才切换**，
 相同则跳过（避免多余的弹出菜单操作）。
+
+---
+
+## 13. 并发安全（双层文件锁）
+
+`gemini-ax` 用两层 `flock(2)` 文件锁避免多进程互相踩踏：
+
+| 锁 | 文件 | 持有范围 |
+|---|---|---|
+| `session.lock` | `~/.config/gemini-ax/session.lock` | 整个写 / 切会话操作（`switch`/`send`/`ask`/`new-chat`） |
+| `ax.lock` | `~/.config/gemini-ax/ax.lock` | 单次 AX 读写的临界区 |
+
+**为什么需要**：AX RPC 在 Gemini.app 主线程与 WebKit 串行处理，
+多进程同时遍历会撞超时挂起，而且活跃会话会被互相切乱。
+
+`ask` 在等待回复的轮询休眠期间**释放 `ax.lock`**，因此长任务进行中
+`state` / `list` / `read` 仍然能秒回（实测 0.1s）。
+
+拿不到锁时不会永久阻塞，而是超时后返回：
+
+```json
+{"ok":false,"action":"ask","code":"busy","error":"another gemini-ax session operation is in progress (session.lock timeout after 15s)"}
+```
+
+遇到 `code: "busy"` 就稍后重试，不要换参数硬冲。

@@ -37,6 +37,10 @@ gemini-ax thinking low|medium|high
 
 gemini-ax send --text "..." [选项]       # 注入并发送
 gemini-ax ask  --text "..." [选项]       # 发送 + 等待完成 + 返回回复
+
+gemini-ax schedule --text "..." --every 30m   # 定时任务
+gemini-ax schedule                             # 列出定时任务
+gemini-ax unschedule --id <id>                 # 删除定时任务
 ```
 
 ### send / ask 选项
@@ -53,12 +57,43 @@ gemini-ax ask  --text "..." [选项]       # 发送 + 等待完成 + 返回回�
 | `--no-submit` | 只注入不发送（用于预览/调试） |
 | `--wait` | 发送后等待生成完成（`ask` 默认开启） |
 | `--timeout <秒>` | 等待上限，默认 300 |
+| `--notify <agent>` | 完成后通过 bridge 消息总线通知该 agent |
+| `--notify-mac` | 完成后发 macOS 本地通知 |
 
 输出统一为单行 JSON：
 
 ```json
 {"ok":true,"action":"ask","conversation":"Gemini – ...","text":"...","elapsed_sec":29.31}
 ```
+
+## 定时任务
+
+任务存在 `~/.config/gemini-ax/schedule.json`，由一个只负责看表的调度进程驱动。
+
+```bash
+gemini-ax schedule --conv "项目X" --text "汇报进度" --every 30m
+gemini-ax schedule --text "开始今天的任务" --once --at 09:30
+gemini-ax schedule                    # 查看（含下次执行时间）
+gemini-ax unschedule --id t1797...    # 删除
+gemini-ax tick --dry-run              # 手动跑一次到期任务
+```
+
+每个任务等价于一次 `ask`（切会话 → 注入 → 提交 → 等待 → 记录结果）。
+结果写入 `~/.config/gemini-ax/tick.log`。
+
+**架构要点**：调度进程**从不访问 AX**。原因见下方「设计要点」第 6 条——
+AX RPC 在 Gemini 主线程串行处理，多进程并发会互相阻塞。
+调度器到点后 fork 一个一次性 `ask` 子进程执行，跑完即退。
+
+## 完成通知
+
+```bash
+gemini-ax ask --conv "X" --text "分析数据" --notify-mac      # 系统通知
+gemini-ax ask --conv "X" --text "分析数据" --notify claude    # 通知另一个 agent
+```
+
+`--notify <agent>` 依赖 `/tmp/gemini_bridge`，消息进入该 agent 的 bus 队列，
+对方用 `bus-rec` 读取即可，无需轮询。
 
 ## 调用 MCP 连接器（让 Gemini 真正干活）
 
@@ -80,6 +115,11 @@ gemini-ax ask --new --mode task \
    侧栏 85 个会话行会让全树遍历从 0.1s 涨到 29s，因此主内容区的查找一律跳过侧栏。
 4. **有界遍历**：主内容是 WKWebView，个别节点会让 AX 调用长时间阻塞，遍历必须设深度与节点上限。
 5. **必须设 messaging timeout**：否则大树上会静默丢子树（实测 68 个会话变 0 个）。
+6. **AX 调用不可并发**：AX RPC 在 Gemini.app 主线程与 WebKit 串行处理，
+   多进程同时遍历会撞超时挂起，且活跃会话会被互相切换。
+   因此常驻的调度进程绝不碰 AX，只 fork 一次性子进程执行。
+7. **launchd 不可用**：launchd 拉起的进程 `AXIsProcessTrusted() == false`，
+   拿不到辅助功能权限。必须由用户会话启动（终端里 `nohup` 可行）。
 
 ## 已知限制
 
@@ -90,15 +130,19 @@ gemini-ax ask --new --mode task \
 | 模式切换器 | 已有会话中可能不渲染 Chat/Task 切换器；`new-chat --mode task` 最可靠 |
 | 长时运行退化 | Gemini 运行数天后 AX 响应会显著变慢，重启可恢复（实测 controls 从 1.8s 退化到 >90s） |
 | 推理与正文混杂 | 二者同为 `AXStaticText`，需启发式区分 |
+| 输出只有视口内容 | `read`/`ask` 返回的都带 `partial: true`，不含滚动区外的历史 |
+| 删除会话 | 未实现（v0.2 待办）：Delete 菜单项不响应 AX 动作，确认框时隐时现 |
 
 ## 目录
 
 ```
 gemini-ax/
 ├── cli/gemini-ax.swift      # CLI 源码
+├── mcp/gemini-ax-mcp.swift  # MCP server（10 个工具）
 ├── probe/axprobe.swift      # 控件探查器
 ├── docs/
 │   ├── CONTROLS.md          # 控件契约与全部踩坑记录
+│   ├── INTEGRATION.md       # 接入各类 agent 的指南
 │   └── controls.json        # 机器可读控件快照
 └── Makefile
 ```

@@ -13,9 +13,12 @@ import ApplicationServices
 // MARK: - 常量
 
 enum C {
+    static let version = "0.1.0"
     static let bundleID = "com.google.GeminiMacOS"
     static let defaultAppPath = "/Applications/Gemini.app"
     static let axTimeout: Float = 8.0
+    static let sessionLockTimeout: Double = 15.0
+    static let axLockTimeout: Double = 10.0
     // 界面元素
     static let sendButton = "send_button"
     static let stopButton = "stop_button"
@@ -25,11 +28,94 @@ enum C {
     static let convPrefix = "sidebar.conversation.c_"
 }
 
+// MARK: - 双层文件锁 (flock)
+
+/// 基于 Darwin 原生 flock(2) 的非阻塞轮询 + 超时文件锁。
+/// 打开时强制加 O_CLOEXEC，避免任何子进程意外继承锁句柄导致死锁。
+final class FileLock {
+    let name: String
+    let path: String
+    private var fd: Int32 = -1
+
+    init(name: String, path: String) {
+        self.name = name
+        self.path = path
+    }
+
+    deinit {
+        unlock()
+    }
+
+    func lock(timeout: Double, pollIntervalUs: useconds_t = 50_000) -> Bool {
+        if fd >= 0 { return true }
+        let dir = (path as NSString).deletingLastPathComponent
+        try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        let opened = open(path, O_CREAT | O_RDWR | O_CLOEXEC, S_IRUSR | S_IWUSR | S_IRGRP | S_IROTH)
+        guard opened >= 0 else { return false }
+        let deadline = CFAbsoluteTimeGetCurrent() + max(0, timeout)
+        while true {
+            if flock(opened, LOCK_EX | LOCK_NB) == 0 {
+                fd = opened
+                return true
+            }
+            let err = errno
+            if err == EINTR { continue }
+            if err != EWOULDBLOCK {
+                close(opened)
+                return false
+            }
+            if CFAbsoluteTimeGetCurrent() >= deadline {
+                close(opened)
+                return false
+            }
+            usleep(pollIntervalUs)
+        }
+    }
+
+    func unlock() {
+        guard fd >= 0 else { return }
+        _ = flock(fd, LOCK_UN)
+        close(fd)
+        fd = -1
+    }
+}
+
+let sessionLock = FileLock(name: "session.lock", path: NSHomeDirectory() + "/.config/gemini-ax/session.lock")
+let axLock = FileLock(name: "ax.lock", path: NSHomeDirectory() + "/.config/gemini-ax/ax.lock")
+var axLockDepth = 0
+
+/// 全局锁序：必须先拿 session.lock，再拿 ax.lock，禁止反向获取。
+func acquireSessionLock(action: String, timeout: Double = C.sessionLockTimeout) {
+    guard sessionLock.lock(timeout: timeout) else {
+        fail(action: action, error: "another gemini-ax session operation is in progress (session.lock timeout after \(Int(timeout))s)", code: "busy")
+    }
+}
+
+/// 短持 AX 临界区锁（同进程内支持可重入计数，退出最外层时立刻释放）。
+@discardableResult
+func withAXLock<T>(action: String = "ax", timeout: Double = C.axLockTimeout, _ body: () -> T) -> T {
+    if axLockDepth > 0 {
+        axLockDepth += 1
+        defer { axLockDepth -= 1 }
+        return body()
+    }
+    guard axLock.lock(timeout: timeout) else {
+        fail(action: action, error: "another gemini-ax AX read/write is in progress (ax.lock timeout after \(Int(timeout))s)", code: "busy")
+    }
+    axLockDepth = 1
+    defer {
+        axLockDepth -= 1
+        if axLockDepth == 0 { axLock.unlock() }
+    }
+    return body()
+}
+
 // MARK: - 输出
 
 struct Out {
     var ok: Bool = false
     var action: String = ""
+    var code: String?
     var error: String?
     var conversation: String?
     var text: String?
@@ -41,11 +127,13 @@ struct Out {
     var generating: Bool?
     var elapsedSec: Double?
     var convID: String?
+    var partial: Bool?
 
     func emit() -> Never {
         var parts: [String] = []
         parts.append("\"ok\":\(ok)")
         parts.append("\"action\":\"\(jsonEscape(action))\"")
+        if let cd = code { parts.append("\"code\":\"\(jsonEscape(cd))\"") }
         if let e = error { parts.append("\"error\":\"\(jsonEscape(e))\"") }
         if let c = conversation { parts.append("\"conversation\":\"\(jsonEscape(c))\"") }
         if let t = text { parts.append("\"text\":\"\(jsonEscape(t))\"") }
@@ -64,6 +152,7 @@ struct Out {
         if let g = generating { parts.append("\"generating\":\(g)") }
         if let e = elapsedSec { parts.append(String(format: "\"elapsed_sec\":%.2f", e)) }
         if let c = convID { parts.append("\"conv_id\":\"\(jsonEscape(c))\"") }
+        if let p = partial { parts.append("\"partial\":\(p)") }
         print("{" + parts.joined(separator: ",") + "}")
         fflush(stdout)
         exit(ok ? 0 : 1)
@@ -324,10 +413,14 @@ func matchConversation(_ query: String) -> (id: String, title: String)? {
 
 @discardableResult
 func switchConversation(_ query: String) -> Bool {
-    guard let target = matchConversation(query) else { return false }
-    guard let w = axSidebar(),
-          let btn = findFirst(w, depth: 0, { axStr($0, kAXIdentifierAttribute) == target.id }) else { return false }
-    _ = press(btn)
+    let pressed: Bool = withAXLock(action: "switch") {
+        guard let target = matchConversation(query) else { return false }
+        guard let w = axSidebar(),
+              let btn = findFirst(w, depth: 0, { axStr($0, kAXIdentifierAttribute) == target.id }) else { return false }
+        _ = press(btn)
+        return true
+    }
+    guard pressed else { return false }
     usleep(1_500_000)
     return true
 }
@@ -521,10 +614,14 @@ func isGenerating() -> Bool {
 
 @discardableResult
 func inject(_ text: String) -> Bool {
-    guard let c = composer() else { return false }
-    guard AXUIElementSetAttributeValue(c, kAXValueAttribute as CFString, text as CFTypeRef) == .success else { return false }
+    let written: AXUIElement? = withAXLock(action: "inject") {
+        guard let c = composer() else { return nil }
+        guard AXUIElementSetAttributeValue(c, kAXValueAttribute as CFString, text as CFTypeRef) == .success else { return nil }
+        return c
+    }
+    guard let c = written else { return false }
     usleep(700_000)
-    return axStr(c, kAXValueAttribute) == text
+    return withAXLock(action: "inject") { axStr(c, kAXValueAttribute) == text }
 }
 
 /// 等待 send_button 出现且 enabled，然后点击。返回是否真的发出。
@@ -532,11 +629,17 @@ func inject(_ text: String) -> Bool {
 func submit(timeout: Double = 10) -> Bool {
     let deadline = Date().addingTimeInterval(timeout)
     while Date() < deadline {
-        if let sb = byID(C.sendButton) {
-            if axEnabled(sb) {
+        let pressed: AXUIElement? = withAXLock(action: "submit") {
+            if let sb = byID(C.sendButton), axEnabled(sb) {
                 _ = press(sb)
-                usleep(1_200_000)
-                // 验证：composer 应被清空，或 stop_button 出现
+                return sb
+            }
+            return nil
+        }
+        if let sb = pressed {
+            usleep(1_200_000)
+            // 验证：composer 应被清空，或 stop_button 出现
+            return withAXLock(action: "submit") {
                 let cleared = axStr(composer() ?? sb, kAXValueAttribute).isEmpty
                 return cleared || isGenerating() || byID(C.sendButton) == nil
             }
@@ -546,45 +649,48 @@ func submit(timeout: Double = 10) -> Bool {
     return false
 }
 
-/// 读取转录区可见文本。注意：AX 树是虚拟化的，只返回视口内节点。
 /// 读取转录区可见文本。
 /// 注意：主内容区是 WKWebView，节点多且个别节点会让 AX 调用阻塞，
 /// 因此限制深度与访问节点数，超限即返回已收集的部分。
 func readVisible(dedup: Bool = true, maxDepth: Int = 24, maxNodes: Int = 1200) -> [String] {
-    guard let w = axMainPane() else { return [] }
-    var out: [String] = []
-    var seen = Set<String>()
-    var visited = 0
-    func walk(_ el: AXUIElement, _ d: Int) {
-        if d > maxDepth || visited >= maxNodes { return }
-        visited += 1
-        let role = axStr(el, kAXRoleAttribute)
-        if role == "AXStaticText" {
-            let v = axStr(el, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-            if !v.isEmpty, !v.hasPrefix("Gemini is AI"), !(dedup && seen.contains(v)) {
-                seen.insert(v)
-                out.append(v)
+    withAXLock(action: "read") {
+        guard let w = axMainPane() else { return [] }
+        var out: [String] = []
+        var seen = Set<String>()
+        var visited = 0
+        func walk(_ el: AXUIElement, _ d: Int) {
+            if d > maxDepth || visited >= maxNodes { return }
+            visited += 1
+            let role = axStr(el, kAXRoleAttribute)
+            if role == "AXStaticText" {
+                let v = axStr(el, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !v.isEmpty, !v.hasPrefix("Gemini is AI"), !(dedup && seen.contains(v)) {
+                    seen.insert(v)
+                    out.append(v)
+                }
             }
+            for c in axChildren(el) { walk(c, d + 1) }
         }
-        for c in axChildren(el) { walk(c, d + 1) }
+        walk(w, 0)
+        return out
     }
-    walk(w, 0)
-    return out
 }
 
-/// 轮询直到生成结束；结束后短暂等待让转录区渲染
-func waitIdle(timeout: Double = 300) -> Bool {
+/// 轮询直到生成结束；sleep 期间释放 ax.lock，保证外部 state/list 随时秒回。
+func waitIdle(timeout: Double = 300, action: String = "ask") -> Bool {
     let start = Date()
     var idleTicks = 0
     while Date().timeIntervalSince(start) < timeout {
-        if isGenerating() {
+        let generating = withAXLock(action: action) { isGenerating() }
+        if generating {
             idleTicks = 0
         } else {
             idleTicks += 1
-            // 连续两次确认不在生成，再给渲染留时间
+            // 连续两次确认不在生成，再给渲染留时间（sleep 不持 ax.lock）
             if idleTicks >= 2 {
                 usleep(1_500_000)
-                if !isGenerating() { return true }
+                let stillGenerating = withAXLock(action: action) { isGenerating() }
+                if !stillGenerating { return true }
                 idleTicks = 0
             }
         }
@@ -710,103 +816,149 @@ func saveSchedule(_ tasks: [ScheduledTask]) {
 
 func nowTs() -> Double { Date().timeIntervalSince1970 }
 
-/// tick：执行所有到期任务。由 launchd 定时调用，也可手动跑。
+/// tick：执行所有到期任务（与 daemon 共用 fork 子进程路径，自身绝不碰 AX）。
 func runTick(dryRun: Bool) -> Int {
-    var tasks = loadSchedule()
-    let now = nowTs()
-    var due = 0
-    for i in tasks.indices {
-        guard tasks[i].enabled else { continue }
-        guard now >= tasks[i].nextRun else { continue }
-        due += 1
-        let t = tasks[i]
-        if dryRun {
+    if dryRun {
+        let tasks = loadSchedule()
+        let now = nowTs()
+        var due = 0
+        for t in tasks where t.enabled && now >= t.nextRun {
+            due += 1
             print("DUE id=\(t.id) conv=\(t.conv ?? "<current>") text=\(t.text.prefix(40))")
-            continue
         }
-        // 执行：等价于 ask
-        var ok = false
-        var summary = ""
-        if isGenerating() {
-            summary = "skipped: Gemini still generating"
-        } else {
-            if let c = t.conv {
-                if !switchConversation(c) {
-                    summary = "conv not found: \(c)"
-                } else if inject(t.text) && submit() {
-                    let done = waitIdle(timeout: t.timeout)
-                    let msgs = readVisible()
-                    ok = done
-                    summary = (done ? "ok" : "timeout") + ": " + msgs.suffix(2).joined(separator: " ")
-                    if summary.count > 200 { summary = String(summary.prefix(200)) }
-                } else {
-                    summary = "inject/submit failed"
-                }
-            } else if inject(t.text) && submit() {
-                let done = waitIdle(timeout: t.timeout)
-                ok = done
-                summary = done ? "ok" : "timeout"
-            } else {
-                summary = "inject/submit failed"
-            }
-        }
-        tasks[i].lastRun = nowTs()
-        tasks[i].lastResult = summary
-        if tasks[i].everySec > 0 {
-            tasks[i].nextRun = nowTs() + tasks[i].everySec
-        } else {
-            tasks[i].enabled = false        // 一次性任务执行后停用
-            tasks[i].nextRun = 0
-        }
-        tasks[i].lastResult = (ok ? "ok " : "") + summary
-        print("RAN id=\(t.id) result=\(summary.prefix(120))")
+        let enabledCount = tasks.filter { $0.enabled }.count
+        if due == 0 { print("no due tasks (\(enabledCount) enabled, \(tasks.count) total)") }
+        return 0
     }
-    if !dryRun && due > 0 { saveSchedule(tasks) }
-    if due == 0 && !dryRun { print("no due tasks") }
+    let ran = executeDueTasksByFork()
+    if ran == 0 {
+        let tasks = loadSchedule()
+        let enabledCount = tasks.filter { $0.enabled }.count
+        print("no due tasks (\(enabledCount) enabled, \(tasks.count) total)")
+    }
     return 0
 }
 
-/// 确保 launchd 已安装每 N 秒检查一次的 agent
-func ensureLaunchAgent(intervalSec: Int) -> String {
-    let home = NSHomeDirectory()
-    let bin = home + "/.local/bin/gemini-ax"
-    let plist = home + "/Library/LaunchAgents/com.local.gemini-ax-timer.plist"
-    let xml = """
-    <?xml version="1.0" encoding="UTF-8"?>
-    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-    <plist version="1.0">
-    <dict>
-      <key>Label</key><string>com.local.gemini-ax-timer</string>
-      <key>ProgramArguments</key>
-      <array><string>\(bin)</string><string>tick</string></array>
-      <key>StartInterval</key><integer>\(intervalSec)</integer>
-      <key>RunAtLoad</key><false/>
-      <key>StandardOutPath</key><string>\(home)/.config/gemini-ax/tick.log</string>
-      <key>StandardErrorPath</key><string>\(home)/.config/gemini-ax/tick.log</string>
-    </dict>
-    </plist>
-    """
-    try? FileManager.default.createDirectory(atPath: home + "/.config/gemini-ax", withIntermediateDirectories: true)
-    try? xml.write(toFile: plist, atomically: true, encoding: .utf8)
+/// 确保后台调度守护进程在跑。
+///
+/// 设计（采纳方案 3）：daemon **绝不碰 AX**，也不在 fork 前持任何 flock。
+/// 实测 AX RPC 在 Gemini.app 主线程串行处理，多进程并发遍历会撞超时挂起，
+/// 因此 daemon 只负责看表，到点后 fork 一次性 `gemini-ax ask` 子进程执行，
+/// 子进程自行获取 session.lock / ax.lock 并继承终端的 TCC 授权，跑完即退。
+func ensureTickDaemon(intervalSec: Int = 60) -> Bool {
+    let pidPath = NSHomeDirectory() + "/.config/gemini-ax/tick.pid"
+    if let raw = try? String(contentsOfFile: pidPath, encoding: .utf8),
+       let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+       kill(pid, 0) == 0 {
+        return true
+    }
+    guard let selfPath = Bundle.main.executablePath ?? CommandLine.arguments.first else { return false }
+    let logPath = NSHomeDirectory() + "/.config/gemini-ax/tick.log"
+    try? FileManager.default.createDirectory(
+        atPath: NSHomeDirectory() + "/.config/gemini-ax", withIntermediateDirectories: true)
+
     let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/bin/launchctl")
-    p.arguments = ["bootstrap", "gui/\(getuid())", plist]
-    try? p.run(); p.waitUntilExit()
-    return plist
+    p.executableURL = URL(fileURLWithPath: selfPath)
+    p.arguments = ["daemon", "--interval", "\(intervalSec)"]
+    p.standardInput = FileHandle.nullDevice
+    if let fh = FileHandle(forWritingAtPath: logPath) {
+        fh.seekToEndOfFile(); p.standardOutput = fh; p.standardError = fh
+    } else {
+        FileManager.default.createFile(atPath: logPath, contents: nil)
+        if let fh = FileHandle(forWritingAtPath: logPath) { p.standardOutput = fh; p.standardError = fh }
+    }
+    do { try p.run() } catch { return false }
+    let pid = p.processIdentifier
+    try? "\(pid)".write(toFile: pidPath, atomically: true, encoding: .utf8)
+    usleep(300_000)
+    return kill(pid, 0) == 0
 }
 
-/// 读取当前会话的轮次数（来自 chat.turnNavigationScrubber 的 description，如 "Chat turn navigation, 3 turns"）
+/// 常驻调度循环：只看表 + fork 子进程，不访问 AX、不持有 session.lock/ax.lock。
+/// 注意：不要设置 signal(SIGCHLD, SIG_IGN)，否则会破坏 Process.waitUntilExit() 的子进程回收与退出码读取。
+func runDaemon(intervalSec: Int) -> Int {
+    let pidPath = NSHomeDirectory() + "/.config/gemini-ax/tick.pid"
+    try? "\(getpid())".write(toFile: pidPath, atomically: true, encoding: .utf8)
+    let cleanup: @convention(c) (Int32) -> Void = { _ in
+        try? FileManager.default.removeItem(atPath: NSHomeDirectory() + "/.config/gemini-ax/tick.pid")
+        exit(0)
+    }
+    signal(SIGTERM, cleanup); signal(SIGINT, cleanup)
+
+    while true {
+        _ = executeDueTasksByFork()
+        sleep(UInt32(max(10, intervalSec)))
+    }
+}
+
+/// 读取任务表，对到期任务 fork 一次性子进程执行。
+/// daemon 本身不触碰 AX、不持锁 —— 真正的锁获取与 AX 操作全部发生在子进程里。
+@discardableResult
+func executeDueTasksByFork() -> Int {
+    let snapshot = loadSchedule()
+    let now = nowTs()
+    var ran = 0
+    guard let selfPath = Bundle.main.executablePath ?? CommandLine.arguments.first else { return 0 }
+
+    for t in snapshot {
+        guard t.enabled, now >= t.nextRun else { continue }
+        ran += 1
+        var a: [String] = ["ask", "--text", t.text, "--timeout", String(Int(t.timeout))]
+        if let c = t.conv { a += ["--conv", c] }
+        if let m = t.mode { a += ["--mode", m] }
+
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: selfPath)
+        p.arguments = a
+        p.standardInput = FileHandle.nullDevice
+        let out = Pipe()
+        p.standardOutput = out; p.standardError = out
+        var resultStr = ""
+        do {
+            try p.run()
+            // 读空管道再 waitUntilExit，避免子进程输出撑满管道阻塞
+            let outData = out.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
+            if p.terminationStatus == 0 {
+                resultStr = "ok"
+            } else if let s = String(data: outData, encoding: .utf8), s.contains("\"code\":\"busy\"") {
+                resultStr = "busy"
+            } else {
+                resultStr = "exit=\(p.terminationStatus)"
+            }
+        } catch {
+            resultStr = "spawn failed: \(error)"
+        }
+
+        // 重新加载 schedule.json 后仅回写当前任务，避免覆盖 ask 期间外部新增/删除的任务
+        var latest = loadSchedule()
+        if let idx = latest.firstIndex(where: { $0.id == t.id }) {
+            latest[idx].lastRun = nowTs()
+            latest[idx].lastResult = resultStr
+            if latest[idx].everySec > 0 {
+                latest[idx].nextRun = nowTs() + latest[idx].everySec
+            } else {
+                latest[idx].enabled = false
+                latest[idx].nextRun = 0
+            }
+            saveSchedule(latest)
+        }
+        print("[\(ISO8601DateFormatter().string(from: Date()))] ran \(t.id) \(resultStr)")
+        fflush(stdout)
+    }
+    return ran
+}
+
+/// 读取当前会话的轮次数（来自 chat.turnNavigationScrubber 的 description）
 func currentTurnCount() -> Int {
     guard let w = axWindow(),
           let sc = findBounded(w, 0, 30, 3000, { axStr($0, kAXIdentifierAttribute) == "chat.turnNavigationScrubber" })
     else { return -1 }
     let d = axStr(sc, kAXDescriptionAttribute)
-    let nums = d.split(separator: " ").compactMap { Int($0) }
-    return nums.first ?? -1
+    return d.split(separator: " ").compactMap { Int($0) }.first ?? -1
 }
 
 /// 从当前可见消息中扣掉注入前已有的文本，只留下本次新增部分。
-/// 视口可能滚动导致顺序变化，因此按「内容计数」对比而非位置。
 func diffNewMessages(baseline: [String], current: [String], prompt: String) -> [String] {
     var counts: [String: Int] = [:]
     for b in baseline { counts[b, default: 0] += 1 }
@@ -817,9 +969,8 @@ func diffNewMessages(baseline: [String], current: [String], prompt: String) -> [
             counts[m]! -= 1
             continue
         }
-        // 用户输入的回显也排除掉
         let mt = m.trimmingCharacters(in: .whitespacesAndNewlines)
-        if mt == promptTrim || mt.hasPrefix(promptTrim.prefix(40)) { continue }
+        if mt == promptTrim || mt.hasPrefix(String(promptTrim.prefix(40))) { continue }
         if mt.hasPrefix("Gemini is AI") { continue }
         out.append(m)
     }
@@ -883,6 +1034,14 @@ struct Args {
     var dryRun = false
     var notify: String?       // 通过 bridge bus 通知的 agent 名
     var notifyMac = false     // 发送 macOS 通知
+    var interval: Int = 60
+
+    /// 从原始参数里取 --key 的整数值
+    func intArg(_ key: String) -> Int? {
+        let raw = Array(CommandLine.arguments.dropFirst())
+        if let i = raw.firstIndex(of: key), i + 1 < raw.count { return Int(raw[i+1]) }
+        return nil
+    }
 }
 
 func parseArgs() -> Args {
@@ -916,8 +1075,10 @@ func parseArgs() -> Args {
         case "--dry-run": a.dryRun = true
         case "--notify": a.notify = val()
         case "--notify-mac": a.notifyMac = true
+        case "--interval": a.interval = Int(val()) ?? 60
         case "--json": a.json = true
         case "-h", "--help": usage()
+        case "--version", "-V": a.sub = "version"
         default:
             if x.hasPrefix("-") { fail(action: "args", error: "unknown flag \(x)") }
             positional.append(x)
@@ -981,8 +1142,8 @@ func usage() -> Never {
     exit(0)
 }
 
-func fail(action: String, error: String) -> Never {
-    var o = Out(); o.action = action; o.error = error
+func fail(action: String, error: String, code: String? = nil) -> Never {
+    var o = Out(); o.action = action; o.code = code; o.error = error
     o.emit()
 }
 
@@ -990,6 +1151,62 @@ func fail(action: String, error: String) -> Never {
 
 let args = parseArgs()
 if args.sub.isEmpty { usage() }
+if args.sub == "version" {
+    print("gemini-ax \(C.version)")
+    exit(0)
+}
+
+// 非 AX 命令先分发：保证 daemon / schedule / unschedule / tick 绝不初始化或触碰 AXUIElement
+switch args.sub {
+case "daemon":
+    let iv = args.intArg("--interval") ?? 60
+    exit(Int32(runDaemon(intervalSec: iv)))
+
+case "tick":
+    exit(Int32(runTick(dryRun: args.dryRun)))
+
+case "schedule":
+    if args.text == nil && args.conv == nil {
+        let tasks = loadSchedule()
+        if tasks.isEmpty { print("[]"); exit(0) }
+        for t in tasks {
+            let next = t.nextRun > 0 ? ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: t.nextRun)) : "-"
+            print("[\(t.id)] enabled=\(t.enabled) every=\(Int(t.everySec))s next=\(next)")
+            print("    conv=\(t.conv ?? "<current>") text=\(t.text.prefix(60))")
+            if let r = t.lastResult { print("    last=\(r.prefix(80))") }
+        }
+        exit(0)
+    }
+    guard let raw = args.text, !raw.isEmpty else { fail(action: "schedule", error: "missing --text") }
+    let everySec: Double
+    if args.once { everySec = 0 } else if let e = args.every { everySec = parseDuration(e) ?? 0 } else {
+        fail(action: "schedule", error: "need --every <30m|2h|1d> or --once")
+    }
+    if everySec <= 0 && !args.once { fail(action: "schedule", error: "invalid --every value") }
+    var tasks = loadSchedule()
+    let id = args.id ?? "t\(Int(nowTs()))"
+    let next = args.once ? (parseAt(args.at) ?? nowTs()) : (nowTs() + everySec)
+    tasks.append(ScheduledTask(id: id, conv: args.conv, text: raw, everySec: everySec,
+                               mode: args.mode, timeout: args.timeout, enabled: true,
+                               lastRun: 0, nextRun: next, lastResult: nil))
+    saveSchedule(tasks)
+    _ = ensureTickDaemon(intervalSec: 60)
+    print("{\"ok\":true,\"id\":\"\(jsonEscape(id))\",\"every_sec\":\(Int(everySec)),\"next_run\":\(next)}")
+    exit(0)
+
+case "unschedule":
+    guard let id = args.id ?? args.text else { fail(action: "unschedule", error: "missing --id") }
+    var tasks = loadSchedule()
+    let before = tasks.count
+    tasks.removeAll { $0.id == id }
+    if tasks.count == before { fail(action: "unschedule", error: "task not found: \(id)") }
+    saveSchedule(tasks)
+    print("{\"ok\":true,\"removed\":\"\(jsonEscape(id))\",\"remaining\":\(tasks.count)}")
+    exit(0)
+
+default:
+    break
+}
 
 guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == C.bundleID }) else {
     fail(action: args.sub.isEmpty ? "init" : args.sub, error: "Gemini is not running")
@@ -1009,7 +1226,7 @@ out.action = args.sub
 
 switch args.sub {
 case "list":
-    let convs = listConversations()
+    let convs = withAXLock(action: "list") { listConversations() }
     let known = loadConvModels()
     out.conversations = convs.map { c in
         var row = ["id": c.id, "title": c.title]
@@ -1019,118 +1236,96 @@ case "list":
     out.ok = true
 
 case "state":
-    out.convID = currentConvID()
-    out.mode = currentMode()
-    out.model = currentModel()
-    out.thinking = currentThinking()
-    out.generating = isGenerating()
-    out.conversation = axWindow().map { axStr($0, kAXTitleAttribute) } ?? ""
+    withAXLock(action: "state") {
+        out.convID = currentConvID()
+        out.mode = currentMode()
+        out.model = currentModel()
+        out.thinking = currentThinking()
+        out.generating = isGenerating()
+        out.conversation = axWindow().map { axStr($0, kAXTitleAttribute) } ?? ""
+    }
     out.ok = true
 
 case "switch":
     guard let q = args.conv else { fail(action: "switch", error: "missing --conv") }
+    acquireSessionLock(action: "switch")
     guard switchConversation(q) else { fail(action: "switch", error: "conversation not found: \(q)") }
-    out.conversation = axWindow().map { axStr($0, kAXTitleAttribute) } ?? ""
+    out.conversation = withAXLock(action: "switch") { axWindow().map { axStr($0, kAXTitleAttribute) } ?? "" }
     out.ok = true
 
 case "delete":
     guard let q = args.conv ?? args.text else {
         fail(action: "delete", error: "missing --conv <标题|id>")
     }
-    let r = deleteConversation(q, skipConfirm: args.yes)
+    acquireSessionLock(action: "delete")
+    let r = withAXLock(action: "delete") { deleteConversation(q, skipConfirm: args.yes) }
     if !r.ok { fail(action: "delete", error: r.error ?? "delete failed") }
     out.conversation = q
     out.ok = true
 
 case "read":
-    if let q = args.conv { guard switchConversation(q) else { fail(action: "read", error: "conversation not found: \(q)") } }
+    if let q = args.conv {
+        acquireSessionLock(action: "read")
+        guard switchConversation(q) else { fail(action: "read", error: "conversation not found: \(q)") }
+    }
     var msgs = readVisible()
     if args.limit > 0, msgs.count > args.limit { msgs = Array(msgs.suffix(args.limit)) }
     out.messages = msgs
     out.text = msgs.joined(separator: "\n")
+    out.partial = true   // 转录区虚拟化：只包含视口内节点
     out.ok = true
 
 case "new-chat":
-    guard let nc = newChatButton() else {
-        fail(action: "new-chat", error: "new chat button not found")
+    acquireSessionLock(action: "new-chat")
+    let clicked: Bool = withAXLock(action: "new-chat") {
+        guard let nc = newChatButton() else { return false }
+        _ = press(nc)
+        return true
     }
-    _ = press(nc)
+    guard clicked else { fail(action: "new-chat", error: "new chat button not found") }
     usleep(2_500_000)
-    if let m = args.mode, !setMode(m) {
-        fail(action: "new-chat", error: "created chat but failed to switch mode to \(m)")
+    if let m = args.mode {
+        let ok = withAXLock(action: "new-chat") { setMode(m) }
+        if !ok { fail(action: "new-chat", error: "created chat but failed to switch mode to \(m)") }
     }
-    out.conversation = axWindow().map { axStr($0, kAXTitleAttribute) } ?? ""
-    out.mode = currentMode()
+    withAXLock(action: "new-chat") {
+        out.conversation = axWindow().map { axStr($0, kAXTitleAttribute) } ?? ""
+        out.mode = currentMode()
+    }
     out.ok = true
 
 case "mode":
     let want = args.text ?? args.mode ?? ""
     guard ["task", "chat"].contains(want.lowercased()) else { fail(action: "mode", error: "usage: gemini-ax mode task|chat") }
-    guard setMode(want) else { fail(action: "mode", error: "failed to switch to \(want) (mode toggle absent or generation in progress)") }
-    out.mode = currentMode()
+    acquireSessionLock(action: "mode")
+    let ok = withAXLock(action: "mode") { setMode(want) }
+    guard ok else { fail(action: "mode", error: "failed to switch to \(want) (mode toggle absent or generation in progress)") }
+    out.mode = withAXLock(action: "mode") { currentMode() }
     out.ok = true
 
 case "model":
     guard let want = args.text, !want.isEmpty else { fail(action: "model", error: "usage: gemini-ax model <auto|hydrogen|neon|carbon>") }
-    guard setModel(want) else {
-        let avail = openModelPopover(); dismissPopovers()
+    acquireSessionLock(action: "model")
+    let ok = withAXLock(action: "model") { setModel(want) }
+    guard ok else {
+        let avail = withAXLock(action: "model") {
+            let a = openModelPopover(); dismissPopovers(); return a
+        }
         fail(action: "model", error: "model '\(want)' not found; available: \(avail.joined(separator: " | "))")
     }
-    out.model = currentModel()
+    out.model = withAXLock(action: "model") { currentModel() }
     out.ok = true
 
 case "thinking":
     guard let want = args.text, !want.isEmpty else { fail(action: "thinking", error: "usage: gemini-ax thinking <low|medium|high>") }
-    guard setThinking(want) else {
-        let model = currentModel()
+    acquireSessionLock(action: "thinking")
+    let ok = withAXLock(action: "thinking") { setThinking(want) }
+    guard ok else {
+        let model = withAXLock(action: "thinking") { currentModel() }
         fail(action: "thinking", error: "thinking level unavailable for current model (\(model)). The picker only appears for models that expose it; level options are Low/Medium/High.")
     }
-    out.thinking = currentThinking()
+    out.thinking = withAXLock(action: "thinking") { currentThinking() }
     out.ok = true
-
-case "tick":
-    exit(Int32(runTick(dryRun: args.dryRun)))
-
-case "schedule":
-    // 列出 / 新增 / 删除
-    if args.text == nil && args.conv == nil {
-        let tasks = loadSchedule()
-        if tasks.isEmpty { print("[]"); exit(0) }
-        for t in tasks {
-            let next = t.nextRun > 0 ? ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: t.nextRun)) : "-"
-            print("[\(t.id)] enabled=\(t.enabled) every=\(Int(t.everySec))s next=\(next)")
-            print("    conv=\(t.conv ?? "<current>") text=\(t.text.prefix(60))")
-            if let r = t.lastResult { print("    last=\(r.prefix(80))") }
-        }
-        exit(0)
-    }
-    // 新增
-    guard let raw = args.text, !raw.isEmpty else { fail(action: "schedule", error: "missing --text") }
-    let everySec: Double
-    if args.once { everySec = 0 } else if let e = args.every { everySec = parseDuration(e) ?? 0 } else {
-        fail(action: "schedule", error: "need --every <30m|2h|1d> or --once")
-    }
-    if everySec <= 0 && !args.once { fail(action: "schedule", error: "invalid --every value") }
-    var tasks = loadSchedule()
-    let id = args.id ?? "t\(Int(nowTs()))"
-    let next = args.once ? (parseAt(args.at) ?? nowTs()) : (nowTs() + everySec)
-    tasks.append(ScheduledTask(id: id, conv: args.conv, text: raw, everySec: everySec,
-                               mode: args.mode, timeout: args.timeout, enabled: true,
-                               lastRun: 0, nextRun: next, lastResult: nil))
-    saveSchedule(tasks)
-    _ = ensureLaunchAgent(intervalSec: 60)
-    print("{\"ok\":true,\"id\":\"\(id)\",\"every_sec\":\(Int(everySec)),\"next_run\":\(next)}")
-    exit(0)
-
-case "unschedule":
-    guard let id = args.id ?? args.text else { fail(action: "unschedule", error: "missing --id") }
-    var tasks = loadSchedule()
-    let before = tasks.count
-    tasks.removeAll { $0.id == id }
-    if tasks.count == before { fail(action: "unschedule", error: "task not found: \(id)") }
-    saveSchedule(tasks)
-    print("{\"ok\":true,\"removed\":\(id),\"remaining\":\(tasks.count)}")
-    exit(0)
 
 case "send", "ask":
     let isAsk = args.sub == "ask"
@@ -1146,54 +1341,70 @@ case "send", "ask":
         fail(action: args.sub, error: "missing --text or --file")
     }
 
+    // 写/切会话全程持有 session.lock；内部各 AX 步骤短持 ax.lock，waitIdle sleep 期间释放 ax.lock
+    acquireSessionLock(action: args.sub)
+
     // 前置动作
     if args.newChat {
-        guard let nc = newChatButton() else {
-            fail(action: args.sub, error: "new chat button not found")
+        let clicked: Bool = withAXLock(action: args.sub) {
+            guard let nc = newChatButton() else { return false }
+            _ = press(nc)
+            return true
         }
-        _ = press(nc); usleep(2_500_000)
+        guard clicked else { fail(action: args.sub, error: "new chat button not found") }
+        usleep(2_500_000)
     }
     if let q = args.conv {
         guard switchConversation(q) else { fail(action: args.sub, error: "conversation not found: \(q)") }
     }
     if isAsk && !args.wait { /* ask 默认等待 */ }
     // 生成中不能切模式/改模型
-    if isGenerating() {
+    if withAXLock(action: args.sub, { isGenerating() }) {
         fail(action: args.sub, error: "still generating; wait or stop first")
     }
-    if let m = args.mode { guard setMode(m) else { fail(action: args.sub, error: "failed to switch mode to \(m)") } }
+    if let m = args.mode {
+        let ok = withAXLock(action: args.sub) { setMode(m) }
+        guard ok else { fail(action: args.sub, error: "failed to switch mode to \(m)") }
+    }
     if let m = args.model {
-        // 只在模型确实不同的时候才切（避免无谓的 popover 操作）
-        let cur = currentModel().lowercased()
-        if !cur.contains(m.lowercased()) {
-            guard setModel(m) else { fail(action: args.sub, error: "failed to set model \(m)") }
-        } else {
+        let switched: Bool = withAXLock(action: args.sub) {
+            let cur = currentModel().lowercased()
+            if !cur.contains(m.lowercased()) {
+                return setModel(m)
+            } else {
+                saveConvModel(convID: currentConvID(), model: currentModel())
+                return true
+            }
+        }
+        guard switched else { fail(action: args.sub, error: "failed to set model \(m)") }
+    } else {
+        withAXLock(action: args.sub) {
             saveConvModel(convID: currentConvID(), model: currentModel())
         }
-    } else {
-        // 没指定模型：记录当前会话实际使用的模型
-        saveConvModel(convID: currentConvID(), model: currentModel())
     }
-    if let t = args.thinking { guard setThinking(t) else { fail(action: args.sub, error: "failed to set thinking \(t)") } }
+    if let t = args.thinking {
+        let ok = withAXLock(action: args.sub) { setThinking(t) }
+        guard ok else { fail(action: args.sub, error: "failed to set thinking \(t)") }
+    }
 
     // 记录基线：视口文本 + 轮次数（用于提取本次新增的回复）
     let baseline = readVisible()
-    let turnsBefore = currentTurnCount()
+    let turnsBefore = withAXLock(action: args.sub) { currentTurnCount() }
 
     // 注入
     guard inject(text) else { fail(action: args.sub, error: "failed to write composer (element not settable or app busy)") }
     if !args.submitFlag {
         out.ok = true
-        out.text = axStr(composer() ?? axApp, kAXValueAttribute)
+        out.text = withAXLock(action: args.sub) { axStr(composer() ?? axApp, kAXValueAttribute) }
         out.emit()
     }
     guard submit() else { fail(action: args.sub, error: "submit failed (send_button never became enabled)") }
 
     if isAsk || args.wait {
         let start = Date()
-        let done = waitIdle(timeout: args.timeout)
+        let done = waitIdle(timeout: args.timeout, action: args.sub)
         out.elapsedSec = Date().timeIntervalSince(start)
-        out.generating = isGenerating()
+        out.generating = withAXLock(action: args.sub) { isGenerating() }
         // 重取窗口，避免长时间等待后旧引用失效
         var msgs = readVisible()
         if msgs.isEmpty {
@@ -1204,7 +1415,7 @@ case "send", "ask":
         var fresh = diffNewMessages(baseline: baseline, current: msgs, prompt: text)
         // 兜底：内容完全重复导致 diff 为空，但轮次确实增加了 —— 取最后一条非 prompt 文本
         if fresh.isEmpty {
-            let turnsAfter = currentTurnCount()
+            let turnsAfter = withAXLock(action: args.sub) { currentTurnCount() }
             if turnsBefore >= 0 && turnsAfter > turnsBefore {
                 let promptTrim = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 let candidates = msgs.filter {
@@ -1216,12 +1427,15 @@ case "send", "ask":
         }
         out.messages = fresh
         out.text = fresh.joined(separator: "\n")
+        out.partial = true
         if !done {
-            fail(action: args.sub, error: "timeout waiting for completion; partial output captured")
+            out.ok = false
+            out.error = "timeout waiting for completion; partial output captured"
+            out.emit()
         }
         if fresh.isEmpty { out.error = "no new visible transcript text (virtualized viewport may have scrolled)" }
     }
-    out.conversation = axWindow().map { axStr($0, kAXTitleAttribute) } ?? ""
+    out.conversation = withAXLock(action: args.sub) { axWindow().map { axStr($0, kAXTitleAttribute) } ?? "" }
 
     // 完成通知
     if let agent = args.notify {
