@@ -1,3 +1,4 @@
 probe/axprobe
+cli/gemini-ax
 *.o
 .DS_Store
