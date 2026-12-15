@@ -13,7 +13,7 @@ import ApplicationServices
 // MARK: - 常量
 
 enum C {
-    static let version = "0.2.3"
+    static let version = "0.3.0"
     static let bundleID = "com.google.GeminiMacOS"
     static let defaultAppPath = "/Applications/Gemini.app"
     static let axTimeout: Float = 8.0

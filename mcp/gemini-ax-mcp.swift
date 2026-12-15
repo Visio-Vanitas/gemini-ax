@@ -362,6 +362,30 @@ func isBridgeEnabled() -> Bool {
     return true
 }
 
+/// Controls which tools are advertised in `tools/list` (all tools remain callable in `tools/call` for backward compatibility).
+/// Modes: "simple" (default, Codex-style 2-tool surface: gemini + gemini-reply), "full" (all AX + optional bridge), "legacy" (v0.2.x gemini_* + bridge_*).
+func mcpToolsetMode() -> String {
+    let argv = CommandLine.arguments
+    if argv.contains("--full-tools") { return "full" }
+    if argv.contains("--legacy-tools") { return "legacy" }
+    if argv.contains("--simple-tools") { return "simple" }
+    for (idx, a) in argv.enumerated() {
+        if a.hasPrefix("--tools=") {
+            let v = String(a.dropFirst("--tools=".count)).lowercased()
+            if ["simple", "full", "legacy"].contains(v) { return v }
+        } else if a == "--tools", idx + 1 < argv.count {
+            let v = argv[idx + 1].lowercased()
+            if ["simple", "full", "legacy"].contains(v) { return v }
+        }
+    }
+    if let env = ProcessInfo.processInfo.environment["GEMINI_AX_MCP_TOOLS"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+       ["simple", "full", "legacy"].contains(env) {
+        return env
+    }
+    return "simple"
+}
+
 // MARK: - Tool Definitions
 
 func toolDefinitions() -> [[String: Any]] {
@@ -402,8 +426,106 @@ func toolDefinitions() -> [[String: Any]] {
         "minimum": 1,
         "description": "Optional target Gemini.app process PID."
     ]
+    let notifySchema: [String: Any] = [
+        "type": "string",
+        "description": "Optional agent name (e.g. 'claude', 'codex') to wake up via bridge bus + local inbox when generation finishes. Returns watch_id on async send or timeout."
+    ]
+    let notifyMacSchema: [String: Any] = [
+        "type": "boolean",
+        "description": "If true, also send a macOS local notification when generation finishes."
+    ]
 
-    var tools: [[String: Any]] = [
+    let simpleTools: [[String: Any]] = [
+        [
+            "name": "gemini",
+            "description": "Start a new Gemini.app conversation (or reuse conversationId/threadId) in the background without stealing focus, wait for the reply, and return threadId, conversationId, and content. Pass async:true for fire-and-forget (optionally with notify).",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "prompt": [
+                        "type": "string",
+                        "description": "The prompt to send to Gemini."
+                    ],
+                    "conversationId": [
+                        "type": "string",
+                        "description": "Optional existing conversation ID (sidebar.conversation.c_... or c_...) or title to reuse instead of starting a new chat."
+                    ],
+                    "threadId": [
+                        "type": "string",
+                        "description": "Alias for conversationId."
+                    ],
+                    "model": modelSchema,
+                    "mode": modeSchema,
+                    "thinking": thinkingSchema,
+                    "timeout_sec": [
+                        "type": "integer",
+                        "minimum": 5,
+                        "maximum": 1800,
+                        "default": 300,
+                        "description": "Max seconds to wait for completion (default 300)."
+                    ],
+                    "async": [
+                        "type": "boolean",
+                        "default": false,
+                        "description": "If true, send without waiting (fire-and-forget) and return threadId + cursor (+ watch_id if notify is set)."
+                    ],
+                    "notify": notifySchema,
+                    "notify_mac": notifyMacSchema,
+                    "instance": instanceSchema,
+                    "pid": pidSchema
+                ],
+                "required": ["prompt"],
+                "additionalProperties": false
+            ]
+        ],
+        [
+            "name": "gemini-reply",
+            "description": "Continue an existing Gemini.app conversation by threadId (or conversationId) returned from a prior 'gemini' call. Runs in the background without stealing focus.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "prompt": [
+                        "type": "string",
+                        "description": "The follow-up prompt to send to Gemini."
+                    ],
+                    "threadId": [
+                        "type": "string",
+                        "description": "The threadId (conv_id, e.g. sidebar.conversation.c_...) returned by 'gemini'."
+                    ],
+                    "conversationId": [
+                        "type": "string",
+                        "description": "Alias for threadId."
+                    ],
+                    "timeout_sec": [
+                        "type": "integer",
+                        "minimum": 5,
+                        "maximum": 1800,
+                        "default": 300,
+                        "description": "Max seconds to wait for completion (default 300)."
+                    ],
+                    "async": [
+                        "type": "boolean",
+                        "default": false,
+                        "description": "If true, send without waiting (fire-and-forget) and return threadId + cursor (+ watch_id if notify is set)."
+                    ],
+                    "notify": notifySchema,
+                    "notify_mac": notifyMacSchema,
+                    "instance": instanceSchema,
+                    "pid": pidSchema
+                ],
+                "required": ["prompt"],
+                "additionalProperties": false
+            ]
+        ]
+    ]
+
+    let toolsetMode = mcpToolsetMode()
+    if toolsetMode == "simple" {
+        return simpleTools
+    }
+
+    var tools: [[String: Any]] = (toolsetMode == "full") ? simpleTools : []
+    tools.append(contentsOf: [
         [
             "name": "gemini_instances",
             "description": "List all running Gemini.app instances (index, pid, active, title), or spawn a new isolated instance (spawn: true) without stealing focus. Each instance has independent active conversation and per-PID locks.",
@@ -527,7 +649,7 @@ func toolDefinitions() -> [[String: Any]] {
                     ],
                     "notify": [
                         "type": "string",
-                        "description": "Optional agent name (e.g. 'agy', 'codex', 'claude') to wake up via bridge bus + local inbox once Gemini finishes generating. Returns a watch_id."
+                        "description": "Optional agent name (e.g. 'claude', 'codex') to wake up via bridge bus + local inbox once Gemini finishes generating. Returns a watch_id."
                     ],
                     "notify_mac": [
                         "type": "boolean",
@@ -640,12 +762,12 @@ func toolDefinitions() -> [[String: Any]] {
                 "additionalProperties": false
             ]
         ]
-    ]
+    ])
 
     if isBridgeEnabled() {
         let queueSchema: [String: Any] = [
             "type": "string",
-            "description": "Optional file-queue alias ('default' -> /tmp/gemini_bridge) or absolute directory path."
+            "description": "Optional file-queue directory path (defaults to configured queue_dir, e.g. /tmp/gemini_bridge)."
         ]
         tools.append(contentsOf: [
             [
@@ -688,7 +810,7 @@ func toolDefinitions() -> [[String: Any]] {
             ],
             [
                 "name": "bridge_bus",
-                "description": "[Optional bridge enhancement] Peer-to-peer agent mailbox over the file-queue bridge (op: 'send' | 'recv' | 'reply') for coordinating with agy/codex/claude/gemini.",
+                "description": "[Optional bridge enhancement] Peer-to-peer agent mailbox over the file-queue bridge (op: 'send' | 'recv' | 'reply') for coordinating across local agents.",
                 "inputSchema": [
                     "type": "object",
                     "properties": [
@@ -699,7 +821,7 @@ func toolDefinitions() -> [[String: Any]] {
                         ],
                         "to": [
                             "type": "string",
-                            "description": "Target agent name for op='send' (e.g. 'agy', 'codex', 'claude')."
+                            "description": "Target agent name for op='send' (e.g. 'claude', 'codex')."
                         ],
                         "agent": [
                             "type": "string",
@@ -790,8 +912,8 @@ func jsonString(_ object: Any) -> String {
     return s
 }
 
-func makeToolResult(_ payload: [String: Any], isError: Bool) -> [String: Any] {
-    return [
+func makeToolResult(_ payload: [String: Any], isError: Bool, includeStructured: Bool = false) -> [String: Any] {
+    var res: [String: Any] = [
         "content": [
             [
                 "type": "text",
@@ -800,6 +922,10 @@ func makeToolResult(_ payload: [String: Any], isError: Bool) -> [String: Any] {
         ],
         "isError": isError
     ]
+    if includeStructured {
+        res["structuredContent"] = payload
+    }
+    return res
 }
 
 func stringArg(_ args: [String: Any], _ key: String) -> String? {
@@ -867,7 +993,72 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
         return nil
     }
 
+    let isCodexFacade = (name == "gemini" || name == "gemini-reply")
+
     switch name {
+    case "gemini", "gemini-reply":
+        let isReply = (name == "gemini-reply")
+        guard let prompt = arguments["prompt"] as? String, !prompt.isEmpty else {
+            return makeToolResult(["ok": false, "error": "Missing required non-empty parameter 'prompt'."], isError: true)
+        }
+        let convID = stringArg(arguments, "threadId") ?? stringArg(arguments, "conversationId")
+        if isReply && convID == nil {
+            return makeToolResult(["ok": false, "error": "Missing required parameter 'threadId' (or 'conversationId')."], isError: true)
+        }
+        let isAsync = boolArg(arguments, "async")
+
+        do {
+            let url = try writeTempPromptFile(prompt)
+            tempFileURL = url
+            cliArgs = [isAsync ? "send" : "ask", "--file", url.path]
+        } catch {
+            return makeToolResult(["ok": false, "error": "Failed to stage prompt text: \(error.localizedDescription)"], isError: true)
+        }
+
+        if let cid = convID {
+            cliArgs += ["--conv", cid]
+        } else {
+            cliArgs.append("--new")
+        }
+        if !isReply {
+            if let mode = stringArg(arguments, "mode") {
+                guard validModes.contains(mode) else {
+                    return makeToolResult(["ok": false, "error": "Invalid 'mode': \(mode). Expected 'task' or 'chat'."], isError: true)
+                }
+                cliArgs += ["--mode", mode]
+            }
+            if let model = stringArg(arguments, "model") {
+                guard validModels.contains(model) else {
+                    return makeToolResult(["ok": false, "error": "Invalid 'model': \(model). Expected auto|hydrogen|neon|carbon."], isError: true)
+                }
+                cliArgs += ["--model", model]
+            }
+            if let thinking = stringArg(arguments, "thinking") {
+                guard validThinking.contains(thinking) else {
+                    return makeToolResult(["ok": false, "error": "Invalid 'thinking': \(thinking). Expected low|medium|high."], isError: true)
+                }
+                cliArgs += ["--thinking", thinking]
+            }
+        }
+        if !isAsync {
+            cliArgs += ["--detail", "minimal", "--max-chars", "8000"]
+            let askTimeout = intArg(arguments, "timeout_sec") ?? 300
+            if askTimeout < 5 || askTimeout > 1800 {
+                return makeToolResult(["ok": false, "error": "Parameter 'timeout_sec' must be between 5 and 1800."], isError: true)
+            }
+            cliArgs += ["--timeout", String(askTimeout)]
+            timeoutSec = Double(askTimeout) + 30.0
+        } else {
+            timeoutSec = 60.0
+        }
+        if let notifyAgent = stringArg(arguments, "notify") {
+            cliArgs += ["--notify", notifyAgent]
+        }
+        if boolArg(arguments, "notify_mac") {
+            cliArgs.append("--notify-mac")
+        }
+        if let err = appendInstanceArgs(&cliArgs) { return err }
+
     case "gemini_instances":
         cliArgs = ["instances"]
         if boolArg(arguments, "spawn") {
@@ -1145,9 +1336,20 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
 
     // Keep output compact: viewport/sidebar semantics live in initialize.instructions & schemas;
     // here we preserve only compact boolean/numeric markers (partial, cursor, cursor_lost, truncated, total, returned).
-    if name == "gemini_read" || name == "gemini_ask" {
+    if name == "gemini_read" || name == "gemini_ask" || isCodexFacade {
         if parsed["partial"] == nil {
             parsed["partial"] = true
+        }
+    }
+
+    // Codex-aligned response aliases on `gemini` / `gemini-reply` (while preserving all native fields)
+    if isCodexFacade {
+        if let cid = parsed["conv_id"] as? String, !cid.isEmpty {
+            parsed["threadId"] = cid
+            parsed["conversationId"] = cid
+        }
+        if let txt = parsed["text"] as? String {
+            parsed["content"] = txt
         }
     }
 
@@ -1156,7 +1358,7 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
     if isError && parsed["exit_code"] == nil && run.exitCode != 0 {
         parsed["exit_code"] = run.exitCode
     }
-    return makeToolResult(parsed, isError: isError)
+    return makeToolResult(parsed, isError: isError, includeStructured: isCodexFacade)
 }
 
 // MARK: - JSON-RPC 2.0 Server Loop
@@ -1209,9 +1411,9 @@ func handleRequest(_ req: [String: Any], mode: FramingMode) {
             ],
             "serverInfo": [
                 "name": "gemini-ax-mcp",
-                "version": "0.2.3"
+                "version": "0.3.0"
             ],
-            "instructions": "Controls native macOS Gemini.app in the background via gemini-ax without stealing focus. Connects directly to the trusted background Unix socket server (~/.config/gemini-ax/server.sock) when running so untrusted MCP hosts (e.g. Electron apps) work without TCC Accessibility permission; if you get server_not_running, ask the user to run 'gemini-ax server start' in a trusted Terminal. Token-saving defaults: gemini_read/gemini_ask default to detail='minimal' (assistant reply only) + max_chars=8000; gemini_list defaults to limit=20 (use query to filter). Pass 'since' with the returned 'cursor' for incremental reads (cursor_lost:true means viewport scrolled past anchor). Transcript is virtualized (partial:true). Use gemini_instances to inspect or spawn isolated Gemini.app instances (pass instance or pid to isolate background work). Optional file-queue bridge enhancement (bridge_status/bridge_exec/bridge_bus/bridge_raw) is enabled by default and can be toggled off via 'gemini-ax config bridge off' or GEMINI_AX_BRIDGE=0."
+            "instructions": "Controls native macOS Gemini.app in the background via gemini-ax without stealing focus. Default Codex-style 2-tool surface: call 'gemini' with {prompt} to start a conversation and receive {threadId, conversationId, content}, then call 'gemini-reply' with {prompt, threadId} to continue the thread. Pass async:true (optionally with notify:'<agent>') for fire-and-forget with automatic completion wake-up. Connects to the trusted background Unix socket server (~/.config/gemini-ax/server.sock) when running so untrusted MCP hosts work without TCC Accessibility permission; if you get server_not_running, run 'gemini-ax server start' in a trusted Terminal. Set GEMINI_AX_MCP_TOOLS=full (or pass --full-tools) to advertise all low-level gemini_* and optional bridge_* tools in tools/list (all remain callable directly for backward compatibility)."
         ]
         writeFrame(makeResultResponse(id: id, result: result), mode: mode)
 

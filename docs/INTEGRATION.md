@@ -48,17 +48,15 @@ gemini-ax state
 `gemini-ax-mcp` 是单文件 Swift 实现的标准 stdio MCP server（JSON-RPC 2.0，同时兼容换行分隔 JSON 与 `Content-Length` 帧格式，零第三方依赖），内部直接调用 `gemini-ax` CLI，不重复实现 AX 逻辑。
 
 - **CLI 查找顺序**：`GEMINI_AX_BIN` 环境变量 → 同目录 `gemini-ax` → `../cli/gemini-ax` → `~/.local/bin/gemini-ax` → `PATH`
-- **暴露的 10 个工具**：
-  - `gemini_state`：查询当前会话、模式、模型、thinking 强度与生成状态
-  - `gemini_list`：列出侧栏当前可见会话（`id` / `title` / `count`）
-  - `gemini_switch`：按 `conv`（`id` 或标题）后台切换会话
-  - `gemini_read`：读取当前或指定会话视口内可见文本节点（可选 `conv`、`limit`；显式返回 `partial: true`、`visible_node_count` 与 `caveat`）
-  - `gemini_send`：仅发送不等待（支持 `conv` / `new_chat` / `mode` / `model` / `thinking` / `no_submit`）
-  - `gemini_ask`：发送并等待生成结束或超时（支持 `timeout_sec`，默认 300s；超时返回 `isError: true` 及已采集的部分输出）
-  - `gemini_new_chat`：新建空白会话（可选 `mode`）
-  - `gemini_set_mode`：在空白会话切换 `task` / `chat` 模式
-  - `gemini_set_model`：切换模型（`auto` / `hydrogen` / `neon` / `carbon`）
-  - `gemini_set_thinking`：设置思考强度（`low` / `medium` / `high`）
+- **默认暴露的工具（Codex 风格双工具门面）**：
+  - `gemini`：`{ prompt, conversationId? | threadId?, model?, mode?, thinking?, timeout_sec?, async?, notify? }`
+    新建或续聊并等待回复，返回 `threadId` / `conversationId` / `content`（同时保留原有的 `ok` / `text` / `cursor` / `watch_id` 字段，并附带 `structuredContent`）
+  - `gemini-reply`：`{ prompt, threadId | conversationId }` 续聊同一会话，返回结构同上
+- **完整工具视图**（用于调试或直接调用底层原语）：
+  - `GEMINI_AX_MCP_TOOLS=full`（或 `--full-tools`）：暴露 2 个门面工具 + 11 个 `gemini_*` 原语 + 4 个可选 `bridge_*` 工具
+  - `GEMINI_AX_MCP_TOOLS=legacy`：暴露 v0.2.x 的 15 个工具（11 个 `gemini_*` + 4 个 `bridge_*`）
+  - 无论 `tools/list` 展示哪种视图，`tools/call` 始终接受全部工具名（向后兼容）
+  - 底层原语包括：`gemini_state` / `gemini_list`（默认 `limit=20`，支持 `query`）/ `gemini_switch` / `gemini_read`（默认 `detail=minimal`，支持 `since` 游标）/ `gemini_send` / `gemini_ask` / `gemini_new_chat` / `gemini_set_mode` / `gemini_set_model` / `gemini_set_thinking` / `gemini_instances`，以及可选网桥 `bridge_status` / `bridge_exec` / `bridge_bus` / `bridge_raw`
 - 删除会话（`gemini-ax delete`）属于破坏性操作，默认不暴露为 MCP 工具。
 
 ### Claude Code
@@ -106,7 +104,7 @@ agy mcp add --type stdio gemini-ax ~/.local/bin/gemini-ax-mcp
 agy mcp list | grep gemini-ax     # 确认 enabled
 ```
 
-工具 schema 会写到 `~/.gemini/antigravity/mcp/gemini-ax/`（11~15 个 json）。
+工具 schema 会写到 `~/.gemini/antigravity/mcp/gemini-ax/`（默认 2 个，`GEMINI_AX_MCP_TOOLS=full` 时 13~17 个 json）。
 
 **关键：先启动常驻 server**
 
@@ -121,7 +119,7 @@ gemini-ax server status    # 确认 running: true, trusted: true
 server 未运行且调用方无权限时，CLI 会返回明确指引（`code: "server_not_running"`），
 而不是静默失败。`gemini-ax-mcp` 会自动探测并优先走代理。
 
-### 其他 agent（dsh / opencode / 任意 MCP 客户端）
+### 其他 agent（opencode / 任意 MCP 客户端）
 
 统一使用 `gemini-ax-mcp` 这个 stdio server，按各客户端格式填写
 `command` + `args` 即可。找不到配置文件时，通常支持：
@@ -161,15 +159,21 @@ server 未运行且调用方无权限时，CLI 会返回明确指引（`code: "s
 ```markdown
 ## 使用 gemini-ax 驱动 Gemini 桌面客户端
 
+### 默认工具（Codex 风格 2 工具）
+- `gemini({ prompt })` → 开始新会话并等待回复，返回 `threadId` / `conversationId` / `content`
+- `gemini-reply({ prompt, threadId })` → 继续已有会话
+- `async: true` + `notify: "<agent>"` 可发完即走，完成后通过 bridge inbox 唤醒
+
 ### 优先复用对话
-默认不要新建会话。先 `gemini_list`（或 `gemini-ax list`）看有没有相关会话，用
-`gemini_ask(conv="<标题>", text="...")` 续上。只有主题确实无关时才传 `new_chat: true`（CLI 为 `--new`）。
+默认不要新建会话。先用已有 `threadId` 调 `gemini-reply`；
+需要找已有会话时用 CLI `gemini-ax list` / MCP `gemini_list`（`GEMINI_AX_MCP_TOOLS=full`）。
+只有主题确实无关时才调 `gemini({ prompt })`（CLI 为 `ask --new`）。
 
 新建会话会消耗额度、把侧栏弄乱，而且 Gemini 看不到之前的上下文。
 
-### send 与 ask 的区别
-- 需要拿到回复：用 `gemini_ask`（会等到生成完成或超时）
-- 仅投递不等待 / 预填草稿：用 `gemini_send`（可用 `no_submit: true` 仅填框）
+### 同步与异步
+- 需要拿到回复：用 `gemini` / `gemini-reply`（CLI 为 `gemini-ax ask`），会等到生成完成或超时
+- 仅投递不等待 / 预填草稿：传 `async: true`（CLI 为 `gemini-ax send`，可用 `--no-submit` 仅填框）
 
 ### 何时用 Task 模式
 - 需要执行命令、读写文件、调用 MCP 连接器 → `mode: "task"`
@@ -186,7 +190,7 @@ server 未运行且调用方无权限时，CLI 会返回明确指引（`code: "s
 
 ### 不要做的事
 - 不要在生成中切换模式（会失败）
-- 不要把 `gemini_read` / `gemini_ask` 的输出当作完整对话历史（转录区是虚拟化的，只返回当前视口内可见节点，`partial: true`）
+- 不要把 `gemini_ax read` 的输出当作完整对话历史（转录区是虚拟化的，只返回当前视口内可见节点，`partial: true`）
 - 删除会话需显式使用 CLI（`gemini-ax delete`）或手动操作
 ```
 
@@ -227,13 +231,14 @@ gemini-ax ask --new --mode task --text "回复 OK" --timeout 60
 | 命令突然很慢（>10s） | Gemini 长跑后 AX 退化 | 重启 Gemini |
 | `submit failed` | send_button 未变 enabled | 检查输入是否为空 |
 | `thinking level unavailable` | 该模型不暴露强度选项 | 正常现象 |
+| `server_not_running` | 常驻 server 未启动且调用方无 AX 权限 | 在已授权终端执行 `gemini-ax server start` |
 
 ---
 
 ## 9. 定时任务
 
 `gemini-ax` 自带一个轻量调度器：任务存在 `~/.config/gemini-ax/schedule.json`，
-由 launchd 每分钟触发 `gemini-ax tick` 执行到期任务。
+由一个只负责看表的调度守护进程（`gemini-ax daemon`，在首次 `schedule` 时自动拉起）每分钟执行到期任务。
 
 ```bash
 # 每 30 分钟，向指定会话追问进度
@@ -250,8 +255,9 @@ gemini-ax unschedule --id t1737...
 gemini-ax tick --dry-run
 ```
 
-**为什么用 launchd 而不是常驻进程**：`gemini-ax` 是无状态的单文件 CLI，
-launchd 负责定时唤醒，重启机器后仍然有效，不占常驻内存。
+**为什么不用 launchd**：launchd 拉起的进程 `AXIsProcessTrusted() == false`，
+拿不到辅助功能权限；调度守护进程因此由用户会话启动（首次 `schedule` 时自动 spawn，
+或手动 `gemini-ax schedule` 触发检查），它本身不碰 AX，到点后 fork 一次性 `ask` 子进程执行。
 
 **任务语义**：每个任务等价于一次 `ask`——切会话 → 注入 → 提交 → 等待 → 记录结果。
 任务执行结果写入 `~/.config/gemini-ax/tick.log`。
