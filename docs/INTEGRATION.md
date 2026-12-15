@@ -98,20 +98,28 @@ Codex 的 CLI 也可直接调用 `gemini-ax`，无需 MCP。
 
 ### Antigravity (agy)
 
-编辑 `~/.gemini/antigravity/mcp_config.json`：
+用 agy 原生命令注册（**不要**手写 `~/.gemini/antigravity/mcp_config.json`——
+那个文件是空的、不是 agy 实际读取的位置，写了也不会生效）：
 
-```json
-{
-  "mcpServers": {
-    "gemini-ax": {
-      "command": "/Users/<you>/.local/bin/gemini-ax-mcp",
-      "args": []
-    }
-  }
-}
+```bash
+agy mcp add --type stdio gemini-ax ~/.local/bin/gemini-ax-mcp
+agy mcp list | grep gemini-ax     # 确认 enabled
 ```
 
-> 该文件当前可能为空或不存在，直接创建即可。
+工具 schema 会写到 `~/.gemini/antigravity/mcp/gemini-ax/`（11~15 个 json）。
+
+**关键：先启动常驻 server**
+
+agy 是 Electron 应用，它 spawn 的进程拿不到辅助功能（TCC）权限，
+直接调用 AX 会失败。必须先在**已授权的终端**里启动一次 server：
+
+```bash
+gemini-ax server start     # 之后所有 CLI / MCP 调用自动走 unix socket 代理
+gemini-ax server status    # 确认 running: true, trusted: true
+```
+
+server 未运行且调用方无权限时，CLI 会返回明确指引（`code: "server_not_running"`），
+而不是静默失败。`gemini-ax-mcp` 会自动探测并优先走代理。
 
 ### 其他 agent（dsh / opencode / 任意 MCP 客户端）
 
