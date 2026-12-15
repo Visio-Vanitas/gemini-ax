@@ -43,6 +43,10 @@ gemini-ax ask  --text "..." [选项]       # 发送 + 等待完成 + 返回回�
 gemini-ax schedule --text "..." --every 30m   # 定时任务
 gemini-ax schedule                             # 列出定时任务
 gemini-ax unschedule --id <id>                 # 删除定时任务
+
+gemini-ax server start|stop|status|restart     # 后台受信任 Unix socket 代理（给 agy/MCP 等无 TCC 宿主用）
+gemini-ax config [show | bridge on|off | bridge queue <path|default>]
+gemini-ax bridge <status|exec|http|ssh|bus|raw|gc> [--queue default]
 ```
 
 ### send / ask 选项
@@ -77,7 +81,7 @@ gemini-ax unschedule --id <id>                 # 删除定时任务
 - `text`: 正文
 - `summary`: 助手回复的简短摘要（可缺省）
 - 加 `--md` 输出 Markdown 分块（`### User` / `### Assistant` / `<details>Thinking...`）
-- 加 `--with-thinking` 才会包含 `thinking` 字段（推理步骤数组）——默认省略以省 token
+- 加 `--with-thinking` 才会包含 `thinking` 字段（推理步骤数组）——默认省略以省 token；折叠态思考区可加 `--expand-thinking` 临时展开读取后再自动恢复
 - `--detail minimal|normal|full` 控制信息量（默认 normal）
 - `--since <cursor>` 只返回该游标之后新增的 turns（游标来自上次输出；若视口滚动导致锚点丢失会置 `cursor_lost: true` 并回退全量）
 - `--max-chars N` 对过长文本做尾部保留截断
@@ -143,6 +147,34 @@ gemini-ax ask --new --mode task \
 **关键**：`@` 提及可以直接作为纯文本写进输入框，Gemini 会自行解析并加载对应 MCP server，
 不需要先输 `@` 等菜单弹出再点选（那样反而会丢失 mention token）。
 
+## 后台服务（`gemini-ax server`）
+
+Electron 类 MCP 宿主（如 Antigravity / agy）或沙箱进程通常没有 macOS 辅助功能（TCC）权限。
+在已授权终端启动一次常驻代理即可解决：
+
+```bash
+gemini-ax server start      # 监听 ~/.config/gemini-ax/server.sock (0600)
+gemini-ax server status     # 查看 PID、trusted、uptime、bridge 状态
+gemini-ax server restart    # 升级二进制后重启
+```
+
+- CLI 与 `gemini-ax-mcp` 会自动探测并优先走 Unix socket 代理，按实例（PID）划分串行队列，避免锁竞争。
+- 若需跳过代理直接执行，传 `--direct`。
+
+## 可选网桥增强（`gemini-ax bridge`，默认开启，可关闭）
+
+内置零依赖原生 Swift 文件队列客户端，直接与 `gemini-net-bridge` 的文件队列互通（默认 `/tmp/gemini_bridge`，别名 `default`/`gemini`），提供 `exec` / `http` / `ssh` / `bus` / `raw` / `gc` 能力，且无需 AX 权限。
+
+```bash
+gemini-ax bridge status                         # 查看 daemon 心跳与队列计数
+gemini-ax bridge exec --cmd "uname -a"          # 原子文件队列执行宿主机命令
+gemini-ax bridge bus send --to agy --text "..." # 跨 agent 邮箱投递
+gemini-ax bridge gc --dry-run --queue default    # 清理 outbox/processed 过期文件
+```
+
+开关优先级（高 → 低）：`--no-bridge` / `--bridge` > `GEMINI_AX_BRIDGE=0|1` > `~/.config/gemini-ax/config.json`（`gemini-ax config bridge off|on`）> 默认开启。
+关闭后，CLI 返回 `code: "bridge_disabled"`，MCP `tools/list` 自动隐藏 4 个 `bridge_*` 工具（退回 11 个纯 AX 工具），不影响任何核心 AX 功能。
+
 ## 设计要点
 
 1. **全程不抢焦点**：只用 `AXUIElementSetAttributeValue` / `AXPerformAction`，从不调用 `activate()`。
@@ -174,7 +206,7 @@ gemini-ax ask --new --mode task \
 ```
 gemini-ax/
 ├── cli/gemini-ax.swift      # CLI 源码
-├── mcp/gemini-ax-mcp.swift  # MCP server（10 个工具）
+├── mcp/gemini-ax-mcp.swift  # MCP server（11 个 AX 工具 + 4 个可选 bridge 工具）
 ├── probe/axprobe.swift      # 控件探查器
 ├── docs/
 │   ├── CONTROLS.md          # 控件契约与全部踩坑记录
@@ -196,7 +228,7 @@ make build-probe
 
 ## 版本
 
-当前 **v0.2.0**。针对 Gemini 1.153.4.1690 / macOS 27.2.0 实测。UI 改版后请重新运行
+当前 **v0.2.2**。针对 Gemini 1.153.4.1690 / macOS 27.2.0 实测。UI 改版后请重新运行
 `make controls && make json` 并更新 `docs/CONTROLS.md`。
 
 ### 待办（v0.3）

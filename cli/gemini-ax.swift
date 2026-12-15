@@ -13,7 +13,7 @@ import ApplicationServices
 // MARK: - 常量
 
 enum C {
-    static let version = "0.2.0"
+    static let version = "0.2.3"
     static let bundleID = "com.google.GeminiMacOS"
     static let defaultAppPath = "/Applications/Gemini.app"
     static let axTimeout: Float = 8.0
@@ -146,6 +146,8 @@ struct Out {
     var returned: Int?
     var pid: Int32?
     var instances: [[String: Any]]?
+    var watchID: String?
+    var notificationPath: String?
 
     private func encodeDictArray(_ arr: [[String: Any]]) -> String {
         let rows = arr.map { d -> String in
@@ -200,6 +202,8 @@ struct Out {
         if let t = markdown { parts.append("\"markdown\":\"\(jsonEscape(t))\"") }
         if let ts = turns { parts.append("\"turns\":\(encodeDictArray(ts))") }
         if let ins = instances { parts.append("\"instances\":\(encodeDictArray(ins))") }
+        if let wid = watchID { parts.append("\"watch_id\":\"\(jsonEscape(wid))\"") }
+        if let np = notificationPath { parts.append("\"notification_path\":\"\(jsonEscape(np))\"") }
         print("{" + parts.joined(separator: ",") + "}")
         fflush(stdout)
         exit(ok ? 0 : 1)
@@ -761,27 +765,44 @@ func readTurns(dedup: Bool = true, maxDepth: Int = 24, maxNodes: Int = 1500) -> 
                 if role == "AXButton" {
                     let v = axStr(el, kAXValueAttribute)
                     if v == "Collapsed" || v == "Expanded" {
-                        seenThinkingBtn = true
+                        if !seenThinkingBtn { seenThinkingBtn = true }
                         if v == "Collapsed" { hasCollapsedThinking = true }
+                        return
+                    }
+                    // 含代码块/结构化内容的长回复：正文被塞进一个
+                    // AXButton#code-widget-download-button-... 的 AXValue 里，
+                    // 而不是 AXStaticText。必须把它当正文收集。
+                    let bid = axStr(el, kAXIdentifierAttribute)
+                    if bid.hasPrefix("code-widget-download-button") && v.count > 0 {
+                        let body = v.trimmingCharacters(in: .whitespacesAndNewlines)
+                        if !body.isEmpty, !(dedup && rowSeen.contains(body)) {
+                            rowSeen.insert(body)
+                            bodyParts.append(body)
+                        }
                     }
                     return
                 }
                 if role == "AXGroup" && seenThinkingBtn {
-                    // 思考步骤容器：跟在思考按钮之后的兄弟 Group，内部可多层嵌套。
-                    // 判定：该子树里只有 AXStaticText（没有 AXButton/标题），
-                    // 且当前还没收集到任何正文 —— 说明它是推理步骤区。
-                    if bodyParts.isEmpty {
-                        var found: [String] = []
-                        func collect(_ e: AXUIElement, _ dd: Int) {
-                            if dd > 8 { return }
-                            if axStr(e, kAXRoleAttribute) == "AXStaticText" {
-                                let v = axStr(e, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
-                                if !v.isEmpty { found.append(v) }
-                            }
-                            for cc in axChildren(e) { collect(cc, dd + 1) }
+                    // 思考步骤容器：跟在思考按钮之后的兄弟 Group，内部多层嵌套。
+                    // 结构判定（不要依赖 bodyParts 是否为空——含代码块的长回复
+                    // 会先被收成正文，那样会把思考步骤整段漏掉）：
+                    //   子树里有 AXStaticText，且没有 AXButton（动作按钮组不算）。
+                    var found: [String] = []
+                    var hasButton = false
+                    func collect(_ e: AXUIElement, _ dd: Int) {
+                        if dd > 8 { return }
+                        let r = axStr(e, kAXRoleAttribute)
+                        if r == "AXButton" { hasButton = true; return }
+                        if r == "AXStaticText" {
+                            let v = axStr(e, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                            if !v.isEmpty { found.append(v) }
                         }
-                        collect(el, 0)
-                        if !found.isEmpty { thinking.append(contentsOf: found); return }
+                        for cc in axChildren(e) { collect(cc, dd + 1) }
+                    }
+                    collect(el, 0)
+                    if !found.isEmpty && !hasButton {
+                        thinking.append(contentsOf: found)
+                        return
                     }
                 }
                 for c in axChildren(el) { walkContent(c, d + 1) }
@@ -1011,25 +1032,237 @@ func waitIdle(timeout: Double = 300, action: String = "ask") -> Bool {
     return false
 }
 
+// MARK: - 配置与可选网桥/文件桥增强 (gemini-net-bridge 融合)
+
+struct BridgeConfig: Codable {
+    var enabled: Bool = true
+    var queueDir: String = "/tmp/gemini_bridge"
+    var extraQueues: [String] = []
+    var defaultTimeoutSec: Double = 120
+    var staleOutboxTTLSec: Double = 3600
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case queueDir = "queue_dir"
+        case extraQueues = "extra_queues"
+        case defaultTimeoutSec = "default_timeout_sec"
+        case staleOutboxTTLSec = "stale_outbox_ttl_sec"
+    }
+}
+
+struct AppConfig: Codable {
+    var bridge: BridgeConfig = BridgeConfig()
+}
+
+func appConfigPath() -> String {
+    NSHomeDirectory() + "/.config/gemini-ax/config.json"
+}
+
+func loadAppConfig() -> AppConfig {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: appConfigPath())),
+          let cfg = try? JSONDecoder().decode(AppConfig.self, from: data) else {
+        return AppConfig()
+    }
+    return cfg
+}
+
+func saveAppConfig(_ cfg: AppConfig) {
+    let dir = NSHomeDirectory() + "/.config/gemini-ax"
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    if let data = try? enc.encode(cfg) {
+        try? data.write(to: URL(fileURLWithPath: appConfigPath()), options: .atomic)
+    }
+}
+
+func parseBoolEnv(_ raw: String?) -> Bool? {
+    guard let s = raw?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !s.isEmpty else { return nil }
+    if ["0", "false", "off", "no", "disable", "disabled"].contains(s) { return false }
+    if ["1", "true", "on", "yes", "enable", "enabled"].contains(s) { return true }
+    return nil
+}
+
+func normalizeQueueAlias(_ raw: String) -> String {
+    let s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+    switch s.lowercased() {
+    case "gemini", "default": return "/tmp/gemini_bridge"
+    default: return (s as NSString).expandingTildeInPath
+    }
+}
+
+func resolveBridgeConfig(args: Args) -> BridgeConfig {
+    var cfg = loadAppConfig().bridge
+    if let envEnabled = parseBoolEnv(ProcessInfo.processInfo.environment["GEMINI_AX_BRIDGE"]) {
+        cfg.enabled = envEnabled
+    }
+    if let envQ = ProcessInfo.processInfo.environment["GEMINI_AX_BRIDGE_QUEUE"], !envQ.isEmpty {
+        cfg.queueDir = normalizeQueueAlias(envQ)
+    }
+    if let flagEnabled = args.bridgeEnabledOverride {
+        cfg.enabled = flagEnabled
+    }
+    if let flagQ = args.queue, !flagQ.isEmpty {
+        cfg.queueDir = normalizeQueueAlias(flagQ)
+    }
+    return cfg
+}
+
+func bridgeHeartbeat(queueDir: String, fallbackDir: String = "/tmp/gemini_bridge") -> (alive: Bool, info: [String: Any]?) {
+    let primary = (queueDir as NSString).appendingPathComponent("heartbeat.json")
+    let fallback = (fallbackDir as NSString).appendingPathComponent("heartbeat.json")
+    let path = FileManager.default.fileExists(atPath: primary) ? primary : fallback
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
+          let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+        return (false, nil)
+    }
+    let now = Date().timeIntervalSince1970
+    let updatedAt = (obj["updated_at"] as? Double) ?? (obj["updated_at"] as? NSNumber)?.doubleValue ?? 0
+    let pid = (obj["pid"] as? Int32) ?? (obj["pid"] as? NSNumber)?.int32Value ?? 0
+    let fresh = (now - updatedAt) < 35.0
+    let pidAlive = pid > 1 ? (kill(pid, 0) == 0) : fresh
+    return (fresh && pidAlive, obj)
+}
+
+func bridgeQueueCounts(queueDir: String) -> [String: Int] {
+    let fm = FileManager.default
+    var counts: [String: Int] = [:]
+    for sub in ["inbox", "processing", "outbox", "processed"] {
+        let p = (queueDir as NSString).appendingPathComponent(sub)
+        let items = (try? fm.contentsOfDirectory(atPath: p)) ?? []
+        counts[sub] = items.filter { $0.hasSuffix(".json") }.count
+    }
+    return counts
+}
+
+/// 原生文件队列提交：原子写 inbox/.<id>.tmp -> rename -> 轮询 outbox/<id>.result.json -> 超时自动清理未消费请求。
+func bridgeSubmit(queueDir: String, action: String, params: [String: Any], timeoutSec: Double) -> [String: Any] {
+    let hb = bridgeHeartbeat(queueDir: queueDir)
+    guard hb.alive else {
+        return [
+            "ok": false,
+            "action": action,
+            "code": "bridge_unavailable",
+            "queue_dir": queueDir,
+            "error": "gemini-net-bridge daemon is not running or heartbeat is stale (queue: \(queueDir))"
+        ]
+    }
+
+    let fm = FileManager.default
+    let inboxDir = (queueDir as NSString).appendingPathComponent("inbox")
+    let outboxDir = (queueDir as NSString).appendingPathComponent("outbox")
+    try? fm.createDirectory(atPath: inboxDir, withIntermediateDirectories: true)
+    try? fm.createDirectory(atPath: outboxDir, withIntermediateDirectories: true)
+
+    let ms = Int64(Date().timeIntervalSince1970 * 1000)
+    let randHex = UUID().uuidString.replacingOccurrences(of: "-", with: "").prefix(12).lowercased()
+    let jobID = "\(action)_\(ms)_\(randHex)"
+
+    let reqObj: [String: Any] = [
+        "id": jobID,
+        "action": action,
+        "timeout_sec": Int(max(5.0, timeoutSec)),
+        "created_at": Date().timeIntervalSince1970,
+        "params": params
+    ]
+    guard let reqData = try? JSONSerialization.data(withJSONObject: reqObj, options: [.sortedKeys]) else {
+        return ["ok": false, "action": action, "code": "encode_error", "error": "failed to encode bridge request"]
+    }
+
+    let tmpPath = (inboxDir as NSString).appendingPathComponent(".\(jobID).json.tmp")
+    let finalPath = (inboxDir as NSString).appendingPathComponent("\(jobID).json")
+    let outPath = (outboxDir as NSString).appendingPathComponent("\(jobID).result.json")
+
+    do {
+        try reqData.write(to: URL(fileURLWithPath: tmpPath), options: [])
+        if rename(tmpPath, finalPath) != 0 {
+            try? fm.removeItem(atPath: tmpPath)
+            return ["ok": false, "action": action, "code": "enqueue_failed", "error": "rename into inbox failed: errno=\(errno)"]
+        }
+    } catch {
+        try? fm.removeItem(atPath: tmpPath)
+        return ["ok": false, "action": action, "code": "enqueue_failed", "error": "failed to write inbox job: \(error.localizedDescription)"]
+    }
+
+    let deadline = CFAbsoluteTimeGetCurrent() + max(2.0, timeoutSec + 5.0)
+    while CFAbsoluteTimeGetCurrent() < deadline {
+        if fm.fileExists(atPath: outPath), let data = try? Data(contentsOf: URL(fileURLWithPath: outPath)),
+           var resp = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+            let status = (resp["status"] as? String) ?? ""
+            let exitCode = (resp["exit_code"] as? Int) ?? (status == "completed" ? 0 : 1)
+            resp["ok"] = (status == "completed" && exitCode == 0)
+            resp["queue_dir"] = queueDir
+            return resp
+        }
+        usleep(40_000)
+    }
+
+    // 超时后清理仍滞留在 inbox 的孤儿请求，避免迟到执行
+    if fm.fileExists(atPath: finalPath) {
+        try? fm.removeItem(atPath: finalPath)
+    }
+    return [
+        "ok": false,
+        "action": action,
+        "id": jobID,
+        "code": "bridge_timeout",
+        "queue_dir": queueDir,
+        "error": "timed out waiting for bridge outbox response after \(Int(timeoutSec))s"
+    ]
+}
+
+/// 清理 outbox / processed 中超过 TTL 的历史文件，防止队列目录膨胀。
+func bridgeGC(queueDir: String, ttlSec: Double, dryRun: Bool) -> [String: Any] {
+    let fm = FileManager.default
+    let cutoff = Date().timeIntervalSince1970 - max(60.0, ttlSec)
+    var scanned = 0
+    var removed = 0
+    for sub in ["outbox", "processed"] {
+        let dir = (queueDir as NSString).appendingPathComponent(sub)
+        guard let items = try? fm.contentsOfDirectory(atPath: dir) else { continue }
+        for name in items where name.hasSuffix(".json") {
+            scanned += 1
+            let full = (dir as NSString).appendingPathComponent(name)
+            if let attrs = try? fm.attributesOfItem(atPath: full),
+               let mtime = attrs[.modificationDate] as? Date,
+               mtime.timeIntervalSince1970 < cutoff {
+                if !dryRun {
+                    try? fm.removeItem(atPath: full)
+                }
+                removed += 1
+            }
+        }
+    }
+    return [
+        "ok": true,
+        "action": "bridge",
+        "sub": "gc",
+        "queue_dir": queueDir,
+        "ttl_sec": Int(max(60.0, ttlSec)),
+        "dry_run": dryRun,
+        "scanned": scanned,
+        "removed": removed
+    ]
+}
+
 // MARK: - 完成通知
 
-/// 通过 gemini-net-bridge 的 agent 消息总线通知调用方（如果 bridge 在跑）。
-/// 这样沙箱里的 agent 可以 bus_recv 收到结果，而不必轮询。
+/// 通过原生文件队列向 gemini-net-bridge agent 总线投递完成通知。
+/// 遵循 bridge 可选开关：若关闭或网桥未运行则静默跳过返回 false，不影响主流程。
 func notifyViaBus(agent: String, summary: String, convTitle: String) -> Bool {
-    let bridge = "/tmp/gemini_bridge/bin/gemini-bridge"
-    guard FileManager.default.isExecutableFile(atPath: bridge) else { return false }
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: bridge)
-    p.arguments = [
-        "bus", "send",
-        "--to", agent,
-        "--from", "gemini-ax",
-        "--prompt", "[gemini-ax] \(convTitle)\n\(summary)"
-    ]
-    let out = Pipe(); p.standardOutput = out; p.standardError = Pipe()
-    do { try p.run() } catch { return false }
-    p.waitUntilExit()
-    return p.terminationStatus == 0
+    let cfg = resolveBridgeConfig(args: args)
+    guard cfg.enabled else { return false }
+    let resp = bridgeSubmit(
+        queueDir: cfg.queueDir,
+        action: "bus_send",
+        params: [
+            "from": "gemini-ax",
+            "to": agent,
+            "prompt": "[gemini-ax] \(convTitle)\n\(summary)"
+        ],
+        timeoutSec: 15.0
+    )
+    return (resp["ok"] as? Bool) == true
 }
 
 /// 发 macOS 本地通知（终端等场景下更直观）
@@ -1041,6 +1274,553 @@ func notifyMacOS(title: String, body: String) {
     p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
     p.arguments = ["-e", src]
     try? p.run(); p.waitUntilExit()
+}
+
+// MARK: - 异步完成监听与 Agent 唤醒（Watch & Local Inbox）
+
+struct PendingWatch: Codable {
+    let id: String
+    let pid: Int32
+    let convId: String
+    let conversation: String
+    let baselineCursor: String
+    let promptPreview: String
+    let notifyAgent: String?
+    let notifyMac: Bool
+    let createdAt: Double
+    let maxWaitSec: Double
+    var status: String          // "pending" | "delivering" | "delivered" | "expired"
+    var seenGenerating: Bool
+    var idleStreak: Int
+    var switchedAway: Bool
+    var deliveryAttempts: Int
+    var nextRetryAt: Double
+    var lastError: String?
+    var replyText: String?
+    var replyCursor: String?
+    var notificationPath: String?
+}
+
+struct LocalNotificationRecord: Codable {
+    let watchId: String
+    let pid: Int32
+    let convId: String
+    let conversation: String
+    let promptPreview: String
+    let baselineCursor: String
+    let replyCursor: String
+    let text: String
+    let notifyAgent: String?
+    let createdAt: Double
+    let completedAt: Double
+    let elapsedSec: Double
+    var deliveredVia: [String]
+    var busDelivered: Bool
+    var deduped: Bool
+    var acked: Bool
+}
+
+func pendingWatchesPath() -> String {
+    (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-ax/pending_notifications.json")
+}
+
+func watchesLockPath() -> String {
+    (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-ax/watches.lock")
+}
+
+func notificationsDirPath() -> String {
+    (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-ax/notifications")
+}
+
+func watchDedupPath() -> String {
+    (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-ax/watch_dedup.json")
+}
+
+func withWatchesLock<T>(_ body: () -> T) -> T {
+    let lp = watchesLockPath()
+    let dir = (lp as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let fd = open(lp, O_CREAT | O_RDWR, 0o600)
+    if fd < 0 { return body() }
+    defer { flock(fd, LOCK_UN); close(fd) }
+    let deadline = CFAbsoluteTimeGetCurrent() + 5.0
+    while flock(fd, LOCK_EX | LOCK_NB) != 0 {
+        if CFAbsoluteTimeGetCurrent() > deadline { break }
+        usleep(20_000)
+    }
+    return body()
+}
+
+func loadPendingWatchesUnlocked() -> [PendingWatch] {
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: pendingWatchesPath())), !data.isEmpty,
+          let list = try? JSONDecoder().decode([PendingWatch].self, from: data) else {
+        return []
+    }
+    return list
+}
+
+func savePendingWatchesUnlocked(_ list: [PendingWatch]) {
+    let p = pendingWatchesPath()
+    let dir = (p as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    guard let data = try? enc.encode(list) else { return }
+    let tmp = p + ".tmp.\(getpid())"
+    try? data.write(to: URL(fileURLWithPath: tmp))
+    rename(tmp, p)
+}
+
+func activePendingWatchCount() -> Int {
+    let list = loadPendingWatchesUnlocked()
+    return list.filter { $0.status == "pending" || $0.status == "delivering" }.count
+}
+
+func makeWatchID() -> String {
+    let ms = Int64(Date().timeIntervalSince1970 * 1000)
+    let r = UInt32.random(in: 0...UInt32.max)
+    return String(format: "w_%lld_%06x", ms, r & 0xFFFFFF)
+}
+
+func registerWatch(
+    pid: Int32,
+    convId: String,
+    conversation: String,
+    baselineCursor: String,
+    promptPreview: String,
+    notifyAgent: String?,
+    notifyMac: Bool,
+    maxWaitSec: Double = 1800.0,
+    seenGenerating: Bool = false
+) -> PendingWatch {
+    let now = Date().timeIntervalSince1970
+    let w = PendingWatch(
+        id: makeWatchID(),
+        pid: pid,
+        convId: convId,
+        conversation: conversation,
+        baselineCursor: baselineCursor,
+        promptPreview: String(promptPreview.prefix(200)),
+        notifyAgent: notifyAgent,
+        notifyMac: notifyMac,
+        createdAt: now,
+        maxWaitSec: max(30.0, maxWaitSec),
+        status: "pending",
+        seenGenerating: seenGenerating,
+        idleStreak: 0,
+        switchedAway: false,
+        deliveryAttempts: 0,
+        nextRetryAt: 0,
+        lastError: nil,
+        replyText: nil,
+        replyCursor: nil,
+        notificationPath: nil
+    )
+    withWatchesLock {
+        var list = loadPendingWatchesUnlocked()
+        list.append(w)
+        savePendingWatchesUnlocked(list)
+    }
+    return w
+}
+
+func isDedupDeliveredUnlocked(key: String) -> Bool {
+    guard !key.isEmpty,
+          let data = try? Data(contentsOf: URL(fileURLWithPath: watchDedupPath())),
+          let arr = try? JSONDecoder().decode([String].self, from: data) else {
+        return false
+    }
+    return arr.contains(key)
+}
+
+func markDedupDeliveredUnlocked(key: String) {
+    guard !key.isEmpty else { return }
+    var arr: [String] = []
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: watchDedupPath())),
+       let existing = try? JSONDecoder().decode([String].self, from: data) {
+        arr = existing
+    }
+    if !arr.contains(key) {
+        arr.append(key)
+        if arr.count > 200 { arr = Array(arr.suffix(200)) }
+        let p = watchDedupPath()
+        let tmp = p + ".tmp.\(getpid())"
+        if let data = try? JSONEncoder().encode(arr) {
+            try? data.write(to: URL(fileURLWithPath: tmp))
+            rename(tmp, p)
+        }
+    }
+}
+
+func writeLocalNotificationRecord(_ rec: LocalNotificationRecord) -> String {
+    let dir = notificationsDirPath()
+    try? FileManager.default.createDirectory(atPath: dir, withIntermediateDirectories: true)
+    let path = (dir as NSString).appendingPathComponent("\(rec.watchId).json")
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+    if let data = try? enc.encode(rec) {
+        let tmp = path + ".tmp.\(getpid())"
+        try? data.write(to: URL(fileURLWithPath: tmp))
+        rename(tmp, path)
+    }
+    return path
+}
+
+func buildWakeupBusMessage(
+    watchId: String,
+    convId: String,
+    conversation: String,
+    replyCursor: String,
+    elapsedSec: Double,
+    replyText: String,
+    notificationPath: String
+) -> String {
+    let cleanTitle = conversation.replacingOccurrences(of: "Gemini – ", with: "")
+    let maxBusChars = 4000
+    let body: String
+    if replyText.count > maxBusChars {
+        let head = String(replyText.prefix(maxBusChars))
+        body = "\(head)\n... [truncated, full_chars=\(replyText.count), see full_result]"
+    } else if replyText.isEmpty {
+        body = "(no visible text; viewport may have scrolled — see conv_id)"
+    } else {
+        body = replyText
+    }
+    return """
+    [gemini-ax:done] watch_id=\(watchId) conv_id=\(convId) cursor=\(replyCursor) elapsed=\(Int(elapsedSec))s
+    conversation: \(cleanTitle)
+    full_result: \(notificationPath)
+    ---
+    \(body)
+    """
+}
+
+/// 投递单条完成通知（先写本地持久化文件，再尝试 bridge bus_send + macOS 通知，带幂等去重）。
+func deliverWatchResult(
+    watchId: String,
+    pid: Int32,
+    convId: String,
+    conversation: String,
+    promptPreview: String,
+    baselineCursor: String,
+    replyCursor: String,
+    replyText: String,
+    notifyAgent: String?,
+    notifyMac: Bool,
+    createdAt: Double,
+    emitMac: Bool = true
+) -> (busOK: Bool, busSkippedDisabled: Bool, filePath: String, deduped: Bool, error: String?) {
+    let now = Date().timeIntervalSince1970
+    let elapsed = max(0.0, now - createdAt)
+    let dedupKey = (!convId.isEmpty && !replyCursor.isEmpty)
+        ? "\(notifyAgent ?? "_")|\(convId)|\(replyCursor)"
+        : ""
+
+    let alreadyDelivered: Bool = withWatchesLock { isDedupDeliveredUnlocked(key: dedupKey) }
+
+    var rec = LocalNotificationRecord(
+        watchId: watchId,
+        pid: pid,
+        convId: convId,
+        conversation: conversation,
+        promptPreview: promptPreview,
+        baselineCursor: baselineCursor,
+        replyCursor: replyCursor,
+        text: replyText,
+        notifyAgent: notifyAgent,
+        createdAt: createdAt,
+        completedAt: now,
+        elapsedSec: elapsed,
+        deliveredVia: ["file"],
+        busDelivered: false,
+        deduped: alreadyDelivered,
+        acked: false
+    )
+    let filePath = writeLocalNotificationRecord(rec)
+
+    if alreadyDelivered {
+        return (true, false, filePath, true, nil)
+    }
+
+    var busOK = true
+    var busSkippedDisabled = false
+    var lastErr: String? = nil
+
+    if let agent = notifyAgent, !agent.isEmpty {
+        let cfg = resolveBridgeConfig(args: args)
+        if !cfg.enabled {
+            busOK = false
+            busSkippedDisabled = true
+            lastErr = "bridge_disabled (saved to local inbox)"
+        } else {
+            let msg = buildWakeupBusMessage(
+                watchId: watchId,
+                convId: convId,
+                conversation: conversation,
+                replyCursor: replyCursor,
+                elapsedSec: elapsed,
+                replyText: replyText,
+                notificationPath: filePath
+            )
+            let resp = bridgeSubmit(
+                queueDir: cfg.queueDir,
+                action: "bus_send",
+                params: [
+                    "from": "gemini-ax",
+                    "to": agent,
+                    "prompt": msg
+                ],
+                timeoutSec: 15.0
+            )
+            if (resp["ok"] as? Bool) == true {
+                busOK = true
+                rec.deliveredVia.append("bus")
+                rec.busDelivered = true
+            } else {
+                busOK = false
+                lastErr = (resp["error"] as? String) ?? "bus_send failed"
+            }
+        }
+    }
+
+    if emitMac && notifyMac {
+        let cleanTitle = conversation.replacingOccurrences(of: "Gemini – ", with: "")
+        let preview = String(replyText.prefix(200))
+        notifyMacOS(title: "Gemini 已完成", body: preview.isEmpty ? cleanTitle : preview)
+        rec.deliveredVia.append("macos")
+    }
+
+    _ = writeLocalNotificationRecord(rec)
+    if busOK || notifyAgent == nil {
+        withWatchesLock { markDedupDeliveredUnlocked(key: dedupKey) }
+    }
+    return (busOK, busSkippedDisabled, filePath, false, lastErr)
+}
+
+/// 执行一轮 watch 巡检：无待监听项时零 AX 调用；有待监听项时按 PID 走受信任 worker 查询 state/read。
+func runWatchTick(selfPath: String, runQueued: (String, () -> [String: Any]) -> [String: Any]) -> [String: Any] {
+    let snapshot: [PendingWatch] = withWatchesLock { loadPendingWatchesUnlocked() }
+    let active = snapshot.filter { $0.status == "pending" || $0.status == "delivering" }
+    if active.isEmpty {
+        return ["ok": true, "checked": 0, "delivered": 0, "pending": 0, "expired": 0]
+    }
+
+    let now = Date().timeIntervalSince1970
+    var stateByPID: [Int32: [String: Any]] = [:]
+    let pendingPIDs = Set(active.filter { $0.status == "pending" }.map { $0.pid })
+    for pid in pendingPIDs {
+        let qKey = "read_pid_\(pid)"
+        let res = runQueued(qKey) {
+            execTrustedWorker(selfPath: selfPath, args: ["state", "--pid", "\(pid)"], timeoutSec: 15.0)
+        }
+        if let outStr = res["stdout"] as? String,
+           let data = outStr.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (obj["ok"] as? Bool) == true {
+            stateByPID[pid] = obj
+        }
+    }
+
+    var updated = snapshot
+    var deliveredCount = 0
+    var expiredCount = 0
+    let retryBackoffs: [Double] = [5, 15, 45, 120, 300]
+
+    for idx in updated.indices {
+        var w = updated[idx]
+        guard w.status == "pending" || w.status == "delivering" else { continue }
+
+        // 1) 重试投递阶段（已有缓存结果，零 AX 调用）
+        if w.status == "delivering" {
+            if now < w.nextRetryAt { continue }
+            let d = deliverWatchResult(
+                watchId: w.id,
+                pid: w.pid,
+                convId: w.convId,
+                conversation: w.conversation,
+                promptPreview: w.promptPreview,
+                baselineCursor: w.baselineCursor,
+                replyCursor: w.replyCursor ?? "",
+                replyText: w.replyText ?? "",
+                notifyAgent: w.notifyAgent,
+                notifyMac: false,
+                createdAt: w.createdAt,
+                emitMac: false
+            )
+            w.notificationPath = d.filePath
+            w.deliveryAttempts += 1
+            if d.busOK || d.busSkippedDisabled || w.deliveryAttempts >= retryBackoffs.count {
+                w.status = "delivered"
+                w.lastError = d.error
+                deliveredCount += 1
+            } else {
+                w.lastError = d.error
+                let delay = retryBackoffs[min(w.deliveryAttempts - 1, retryBackoffs.count - 1)]
+                w.nextRetryAt = now + delay
+            }
+            updated[idx] = w
+            continue
+        }
+
+        // 2) 超时过期判定
+        if now - w.createdAt > w.maxWaitSec {
+            w.status = "expired"
+            w.lastError = "exceeded max_wait_sec (\(Int(w.maxWaitSec))s)"
+            expiredCount += 1
+            updated[idx] = w
+            continue
+        }
+
+        // 3) 观测对应 PID 的状态
+        guard let st = stateByPID[w.pid] else { continue }
+        let curConvID = (st["conv_id"] as? String) ?? ""
+        let curTitle = (st["conversation"] as? String) ?? w.conversation
+        let generating = (st["generating"] as? Bool) ?? false
+
+        // 如果用户切到了别的会话，绝不强行切回抢会话，仅标记 switchedAway 并等待
+        if !w.convId.isEmpty && !curConvID.isEmpty && curConvID != w.convId {
+            w.switchedAway = true
+            updated[idx] = w
+            continue
+        }
+        w.switchedAway = false
+
+        if generating {
+            w.seenGenerating = true
+            w.idleStreak = 0
+            updated[idx] = w
+            continue
+        }
+
+        w.idleStreak += 1
+        let age = now - w.createdAt
+        let readyToCheck = (w.seenGenerating && w.idleStreak >= 2) || (!w.seenGenerating && age >= 6.0 && w.idleStreak >= 2)
+        guard readyToCheck else {
+            updated[idx] = w
+            continue
+        }
+
+        // 4) 拉取增量结果（复用 read --detail minimal --since）
+        var readArgs = ["read", "--pid", "\(w.pid)", "--detail", "minimal", "--max-chars", "0"]
+        if !w.baselineCursor.isEmpty {
+            readArgs += ["--since", w.baselineCursor]
+        }
+        let readRes = runQueued("read_pid_\(w.pid)") {
+            execTrustedWorker(selfPath: selfPath, args: readArgs, timeoutSec: 20.0)
+        }
+        var replyText = ""
+        var replyCursor = ""
+        var hasNew = false
+        if let outStr = readRes["stdout"] as? String,
+           let data = outStr.trimmingCharacters(in: .whitespacesAndNewlines).data(using: .utf8),
+           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           (obj["ok"] as? Bool) == true {
+            replyText = (obj["text"] as? String) ?? ""
+            replyCursor = (obj["cursor"] as? String) ?? ""
+            hasNew = (obj["has_new"] as? Bool) ?? (!replyText.isEmpty)
+        }
+
+        // 若未曾见过 generating 且尚无新回复且仍在 15s 启动宽限期内，继续等
+        if !w.seenGenerating && !hasNew && age < 15.0 {
+            updated[idx] = w
+            continue
+        }
+
+        w.replyText = replyText
+        w.replyCursor = replyCursor
+        let d = deliverWatchResult(
+            watchId: w.id,
+            pid: w.pid,
+            convId: curConvID.isEmpty ? w.convId : curConvID,
+            conversation: curTitle,
+            promptPreview: w.promptPreview,
+            baselineCursor: w.baselineCursor,
+            replyCursor: replyCursor,
+            replyText: replyText,
+            notifyAgent: w.notifyAgent,
+            notifyMac: w.notifyMac,
+            createdAt: w.createdAt,
+            emitMac: true
+        )
+        w.notificationPath = d.filePath
+        w.deliveryAttempts = 1
+        if d.busOK || d.busSkippedDisabled || w.notifyAgent == nil {
+            w.status = "delivered"
+            w.lastError = d.error
+            deliveredCount += 1
+        } else {
+            w.status = "delivering"
+            w.lastError = d.error
+            w.nextRetryAt = now + retryBackoffs[0]
+        }
+        updated[idx] = w
+    }
+
+    // 持久化：仅保留仍活跃的 pending/delivering（已完成/过期的已写入 notifications/ 归档）
+    let remaining = updated.filter { $0.status == "pending" || $0.status == "delivering" }
+    withWatchesLock {
+        // 合并巡检期间新注册的 watch，避免覆盖并发写入
+        let latest = loadPendingWatchesUnlocked()
+        let snapIDs = Set(snapshot.map { $0.id })
+        let newlyAdded = latest.filter { !snapIDs.contains($0.id) }
+        savePendingWatchesUnlocked(remaining + newlyAdded)
+    }
+
+    return [
+        "ok": true,
+        "checked": active.count,
+        "delivered": deliveredCount,
+        "expired": expiredCount,
+        "pending": remaining.count
+    ]
+}
+
+func loadLocalNotifications(agent: String?, unackedOnly: Bool, limit: Int) -> [[String: Any]] {
+    let dir = notificationsDirPath()
+    guard let files = try? FileManager.default.contentsOfDirectory(atPath: dir) else { return [] }
+    var recs: [LocalNotificationRecord] = []
+    for f in files where f.hasSuffix(".json") && !f.hasPrefix(".") {
+        let p = (dir as NSString).appendingPathComponent(f)
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: p)),
+           let r = try? JSONDecoder().decode(LocalNotificationRecord.self, from: data) {
+            if let a = agent, !a.isEmpty, r.notifyAgent != a { continue }
+            if unackedOnly && r.acked { continue }
+            recs.append(r)
+        }
+    }
+    recs.sort { $0.completedAt > $1.completedAt }
+    let capped = limit > 0 ? Array(recs.prefix(limit)) : recs
+    return capped.map { r in
+        var d: [String: Any] = [
+            "watch_id": r.watchId,
+            "pid": Int(r.pid),
+            "conv_id": r.convId,
+            "conversation": r.conversation,
+            "prompt_preview": r.promptPreview,
+            "reply_cursor": r.replyCursor,
+            "text": r.text,
+            "elapsed_sec": Int(r.elapsedSec),
+            "completed_at": r.completedAt,
+            "delivered_via": r.deliveredVia,
+            "bus_delivered": r.busDelivered,
+            "deduped": r.deduped,
+            "acked": r.acked,
+            "path": (dir as NSString).appendingPathComponent("\(r.watchId).json")
+        ]
+        if let a = r.notifyAgent { d["notify_agent"] = a }
+        return d
+    }
+}
+
+func ackLocalNotification(watchId: String) -> Bool {
+    let p = (notificationsDirPath() as NSString).appendingPathComponent("\(watchId).json")
+    guard let data = try? Data(contentsOf: URL(fileURLWithPath: p)),
+          var rec = try? JSONDecoder().decode(LocalNotificationRecord.self, from: data) else {
+        return false
+    }
+    rec.acked = true
+    _ = writeLocalNotificationRecord(rec)
+    return true
 }
 
 // MARK: - 会话 ↔ 模型映射
@@ -1324,6 +2104,470 @@ func parseAt(_ s: String?) -> Double? {
     return nil
 }
 
+// MARK: - 后台 Unix Socket 服务器 (gemini-ax server)
+
+func defaultServerSockPath() -> String {
+    if let env = ProcessInfo.processInfo.environment["GEMINI_AX_SOCK"], !env.isEmpty {
+        return (env as NSString).expandingTildeInPath
+    }
+    return NSHomeDirectory() + "/.config/gemini-ax/server.sock"
+}
+
+func serverPIDPath() -> String {
+    NSHomeDirectory() + "/.config/gemini-ax/server.pid"
+}
+
+func serverLogPath() -> String {
+    NSHomeDirectory() + "/.config/gemini-ax/server.log"
+}
+
+func makeSockAddrUn(path: String) -> (sockaddr_un, socklen_t)? {
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let bytes = Array(path.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard bytes.count < maxLen else { return nil }
+    withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+        rawBuf.initializeMemory(as: UInt8.self, repeating: 0)
+        for (i, b) in bytes.enumerated() {
+            rawBuf[i] = b
+        }
+    }
+    let len = socklen_t(MemoryLayout.offset(of: \sockaddr_un.sun_path)! + bytes.count + 1)
+    addr.sun_len = UInt8(len)
+    return (addr, len)
+}
+
+@discardableResult
+func writeAllFD(_ fd: Int32, _ data: Data) -> Bool {
+    return data.withUnsafeBytes { rawBuf -> Bool in
+        guard let base = rawBuf.baseAddress else { return true }
+        var sent = 0
+        while sent < data.count {
+            let n = Darwin.write(fd, base.advanced(by: sent), data.count - sent)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            sent += n
+        }
+        return true
+    }
+}
+
+func readLineFD(_ fd: Int32, maxBytes: Int = 16 * 1024 * 1024) -> Data? {
+    var out = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while out.count < maxBytes {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n < 0 {
+            if errno == EINTR { continue }
+            return out.isEmpty ? nil : out
+        }
+        if n == 0 { break }
+        if let nl = buf[0..<n].firstIndex(of: 0x0A) {
+            out.append(contentsOf: buf[0..<nl])
+            return out
+        }
+        out.append(contentsOf: buf[0..<n])
+    }
+    return out.isEmpty ? nil : out
+}
+
+func socketRequest(sockPath: String, payload: [String: Any], timeoutSec: Double) -> [String: Any]? {
+    signal(SIGPIPE, SIG_IGN)
+    guard let (addr0, addrLen) = makeSockAddrUn(path: sockPath) else { return nil }
+    var addr = addr0
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+
+    var tv = timeval(tv_sec: Int(max(1.0, ceil(timeoutSec))), tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+    let connRes = withUnsafePointer(to: &addr) { ptr -> Int32 in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            connect(fd, sa, addrLen)
+        }
+    }
+    guard connRes == 0 else { return nil }
+
+    guard var reqData = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return nil }
+    reqData.append(0x0A)
+    guard writeAllFD(fd, reqData) else { return nil }
+    guard let respData = readLineFD(fd), !respData.isEmpty else { return nil }
+    return try? JSONSerialization.jsonObject(with: respData) as? [String: Any]
+}
+
+func pingServer(sockPath: String, timeoutSec: Double = 1.5) -> [String: Any]? {
+    guard let resp = socketRequest(sockPath: sockPath, payload: ["op": "ping"], timeoutSec: timeoutSec),
+          (resp["ok"] as? Bool) == true else { return nil }
+    return resp
+}
+
+func startServerDetached(sockPath: String) -> (ok: Bool, status: String, info: [String: Any]?, error: String?) {
+    if let info = pingServer(sockPath: sockPath, timeoutSec: 1.0) {
+        return (true, "already_running", info, nil)
+    }
+    guard AXIsProcessTrusted() else {
+        return (false, "permission_denied", nil,
+                "Accessibility permission not granted for the calling process. Run 'gemini-ax server start' from a trusted Terminal.")
+    }
+    guard let selfPath = Bundle.main.executablePath ?? CommandLine.arguments.first else {
+        return (false, "error", nil, "cannot resolve executable path")
+    }
+    let cfgDir = NSHomeDirectory() + "/.config/gemini-ax"
+    try? FileManager.default.createDirectory(atPath: cfgDir, withIntermediateDirectories: true)
+    let logPath = serverLogPath()
+    if !FileManager.default.fileExists(atPath: logPath) {
+        FileManager.default.createFile(atPath: logPath, contents: nil)
+    }
+
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: selfPath)
+    p.arguments = ["server", "run", "--sock", sockPath]
+    p.standardInput = FileHandle.nullDevice
+    if let fh = FileHandle(forWritingAtPath: logPath) {
+        fh.seekToEndOfFile()
+        p.standardOutput = fh
+        p.standardError = fh
+    }
+    do {
+        try p.run()
+    } catch {
+        return (false, "error", nil, "failed to spawn server: \(error.localizedDescription)")
+    }
+
+    let deadline = CFAbsoluteTimeGetCurrent() + 2.5
+    while CFAbsoluteTimeGetCurrent() < deadline {
+        usleep(100_000)
+        if let info = pingServer(sockPath: sockPath, timeoutSec: 0.5) {
+            return (true, "started", info, nil)
+        }
+    }
+    return (false, "timeout", nil, "server spawned (pid \(p.processIdentifier)) but did not respond on \(sockPath); check \(logPath)")
+}
+
+func stopServer(sockPath: String) -> (ok: Bool, status: String) {
+    var hadServer = false
+    if let resp = socketRequest(sockPath: sockPath, payload: ["op": "shutdown"], timeoutSec: 2.0),
+       (resp["ok"] as? Bool) == true {
+        hadServer = true
+    } else if let raw = try? String(contentsOfFile: serverPIDPath(), encoding: .utf8),
+              let pid = Int32(raw.trimmingCharacters(in: .whitespacesAndNewlines)),
+              pid > 1, kill(pid, 0) == 0 {
+        hadServer = true
+        _ = kill(pid, SIGTERM)
+    }
+
+    let deadline = CFAbsoluteTimeGetCurrent() + 2.5
+    while CFAbsoluteTimeGetCurrent() < deadline {
+        if pingServer(sockPath: sockPath, timeoutSec: 0.3) == nil { break }
+        usleep(100_000)
+    }
+    unlink(sockPath)
+    try? FileManager.default.removeItem(atPath: serverPIDPath())
+    return (true, hadServer ? "stopped" : "not_running")
+}
+
+/// 服务器内部调用可信子进程执行单次命令（传入 --direct 防止递归代理）。
+/// 子进程完整继承服务器进程的 TCC 辅助功能权限，同时隔离单次请求的失败/超时与 AX 状态。
+func execTrustedWorker(selfPath: String, args: [String], timeoutSec: Double) -> [String: Any] {
+    let t0 = CFAbsoluteTimeGetCurrent()
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: selfPath)
+    p.arguments = ["--direct"] + args
+    p.standardInput = FileHandle.nullDevice
+    let outPipe = Pipe()
+    let errPipe = Pipe()
+    p.standardOutput = outPipe
+    p.standardError = errPipe
+
+    var outData = Data()
+    var errData = Data()
+    let ioGroup = DispatchGroup()
+
+    do {
+        try p.run()
+    } catch {
+        return [
+            "ok": false,
+            "exit_code": -1,
+            "stdout": "",
+            "stderr": "failed to launch worker: \(error.localizedDescription)",
+            "timed_out": false,
+            "duration_ms": Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+        ]
+    }
+
+    ioGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        outData = outPipe.fileHandleForReading.readDataToEndOfFile()
+        ioGroup.leave()
+    }
+    ioGroup.enter()
+    DispatchQueue.global(qos: .userInitiated).async {
+        errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        ioGroup.leave()
+    }
+
+    let exitSem = DispatchSemaphore(value: 0)
+    p.terminationHandler = { _ in exitSem.signal() }
+
+    var timedOut = false
+    if exitSem.wait(timeout: .now() + max(1.0, timeoutSec)) == .timedOut {
+        timedOut = true
+        p.terminate()
+        if exitSem.wait(timeout: .now() + 2.0) == .timedOut {
+            kill(p.processIdentifier, SIGKILL)
+            _ = exitSem.wait(timeout: .now() + 1.0)
+        }
+    }
+    _ = ioGroup.wait(timeout: .now() + 2.0)
+
+    return [
+        "ok": true,
+        "exit_code": Int(p.terminationStatus),
+        "stdout": String(data: outData, encoding: .utf8) ?? "",
+        "stderr": String(data: errData, encoding: .utf8) ?? "",
+        "timed_out": timedOut,
+        "duration_ms": Int((CFAbsoluteTimeGetCurrent() - t0) * 1000)
+    ]
+}
+
+func classifyExecQueueKey(_ args: [String]) -> String {
+    var target = "default"
+    var i = 0
+    while i < args.count {
+        if args[i] == "--pid", i + 1 < args.count {
+            target = "pid:\(args[i + 1])"
+            break
+        } else if args[i] == "--instance", i + 1 < args.count {
+            target = "inst:\(args[i + 1])"
+            break
+        }
+        i += 1
+    }
+    let sub = args.first(where: { !$0.hasPrefix("-") }) ?? ""
+    let isReadOnly: Bool
+    switch sub {
+    case "state", "list":
+        isReadOnly = true
+    case "instances":
+        isReadOnly = !args.contains("--spawn")
+    case "read":
+        isReadOnly = !args.contains("--conv") && !args.contains("--expand-thinking")
+    default:
+        isReadOnly = false
+    }
+    return "\(isReadOnly ? "read" : "write")_\(target)"
+}
+
+func runServerForeground(sockPath: String, allowUntrusted: Bool) -> Never {
+    signal(SIGPIPE, SIG_IGN)
+    let trusted = AXIsProcessTrusted()
+    if !trusted && !allowUntrusted {
+        fail(action: "server", error: "Accessibility permission not granted; refusing to start untrusted server. Run from a trusted Terminal.", code: "permission_denied")
+    }
+    if pingServer(sockPath: sockPath, timeoutSec: 0.8) != nil {
+        fail(action: "server", error: "server already running at \(sockPath)", code: "already_running")
+    }
+
+    let cfgDir = (sockPath as NSString).deletingLastPathComponent
+    try? FileManager.default.createDirectory(atPath: cfgDir, withIntermediateDirectories: true)
+    chmod(cfgDir, 0o700)
+    unlink(sockPath)
+
+    guard let (addr0, addrLen) = makeSockAddrUn(path: sockPath) else {
+        fail(action: "server", error: "socket path too long: \(sockPath)")
+    }
+    var addr = addr0
+    let listenFD = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard listenFD >= 0 else {
+        fail(action: "server", error: "socket() failed: errno=\(errno)")
+    }
+    let bindRes = withUnsafePointer(to: &addr) { ptr -> Int32 in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            bind(listenFD, sa, addrLen)
+        }
+    }
+    guard bindRes == 0 else {
+        close(listenFD)
+        fail(action: "server", error: "bind(\(sockPath)) failed: errno=\(errno)")
+    }
+    chmod(sockPath, 0o600)
+    guard listen(listenFD, 64) == 0 else {
+        close(listenFD)
+        unlink(sockPath)
+        fail(action: "server", error: "listen() failed: errno=\(errno)")
+    }
+
+    try? "\(getpid())".write(toFile: serverPIDPath(), atomically: true, encoding: .utf8)
+    guard let selfPath = Bundle.main.executablePath ?? CommandLine.arguments.first else {
+        close(listenFD); unlink(sockPath)
+        fail(action: "server", error: "cannot resolve executable path")
+    }
+
+    let startedAt = CFAbsoluteTimeGetCurrent()
+    let stateLock = NSLock()
+    var requestCount = 0
+    var activeJobs = 0
+    var serialQueues: [String: DispatchQueue] = [:]
+    var shuttingDown = false
+
+    func queueFor(_ key: String) -> DispatchQueue {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        if let q = serialQueues[key] { return q }
+        let q = DispatchQueue(label: "gemini-ax.server.\(key)")
+        serialQueues[key] = q
+        return q
+    }
+
+    func shutdownNow() -> Never {
+        stateLock.lock()
+        shuttingDown = true
+        stateLock.unlock()
+        close(listenFD)
+        unlink(sockPath)
+        try? FileManager.default.removeItem(atPath: serverPIDPath())
+        exit(0)
+    }
+
+    signal(SIGTERM, SIG_IGN)
+    signal(SIGINT, SIG_IGN)
+    let sigTermSrc = DispatchSource.makeSignalSource(signal: SIGTERM, queue: DispatchQueue.global())
+    sigTermSrc.setEventHandler { shutdownNow() }
+    sigTermSrc.resume()
+    let sigIntSrc = DispatchSource.makeSignalSource(signal: SIGINT, queue: DispatchQueue.global())
+    sigIntSrc.setEventHandler { shutdownNow() }
+    sigIntSrc.resume()
+
+    print("[\(ISO8601DateFormatter().string(from: Date()))] gemini-ax server listening on \(sockPath) (pid=\(getpid()), trusted=\(trusted))")
+    fflush(stdout)
+
+    // 后台异步完成监听器：无 pending_notifications 时零 AX 开销；有待通知项时每 2.5s 巡检一次
+    let watcherQueue = DispatchQueue(label: "gemini-ax.server.watcher")
+    watcherQueue.async {
+        while true {
+            stateLock.lock()
+            let stopping = shuttingDown
+            stateLock.unlock()
+            if stopping { break }
+            if activePendingWatchCount() > 0 {
+                _ = runWatchTick(selfPath: selfPath) { qKey, work in
+                    var out: [String: Any] = [:]
+                    queueFor(qKey).sync { out = work() }
+                    return out
+                }
+            }
+            usleep(2_500_000)
+        }
+    }
+
+    let connIOQueue = DispatchQueue(label: "gemini-ax.server.conn", attributes: .concurrent)
+
+    while true {
+        let clientFD = accept(listenFD, nil, nil)
+        if clientFD < 0 {
+            if errno == EINTR { continue }
+            stateLock.lock()
+            let stopping = shuttingDown
+            stateLock.unlock()
+            if stopping { break }
+            usleep(50_000)
+            continue
+        }
+
+        connIOQueue.async {
+            defer { close(clientFD) }
+            var tv = timeval(tv_sec: 15, tv_usec: 0)
+            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            func sendJSON(_ obj: [String: Any]) {
+                guard var data = try? JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys]) else { return }
+                data.append(0x0A)
+                _ = writeAllFD(clientFD, data)
+            }
+
+            guard let line = readLineFD(clientFD),
+                  let req = try? JSONSerialization.jsonObject(with: line) as? [String: Any],
+                  let op = req["op"] as? String else {
+                sendJSON(["ok": false, "error": "invalid JSON request"])
+                return
+            }
+
+            switch op {
+            case "ping":
+                stateLock.lock()
+                let reqs = requestCount
+                let act = activeJobs
+                stateLock.unlock()
+                sendJSON([
+                    "ok": true,
+                    "pid": Int(getpid()),
+                    "trusted": AXIsProcessTrusted(),
+                    "uptime_sec": Int(CFAbsoluteTimeGetCurrent() - startedAt),
+                    "requests": reqs,
+                    "active": act,
+                    "pending_watches": activePendingWatchCount(),
+                    "sock": sockPath,
+                    "version": C.version
+                ])
+
+            case "shutdown":
+                sendJSON(["ok": true, "status": "stopping"])
+                DispatchQueue.global().asyncAfter(deadline: .now() + 0.05) {
+                    shutdownNow()
+                }
+
+            case "exec":
+                guard let workerArgs = req["args"] as? [String], !workerArgs.isEmpty else {
+                    sendJSON(["ok": false, "error": "missing args array"])
+                    return
+                }
+                let timeoutSec = (req["timeout_sec"] as? Double)
+                    ?? (req["timeout_sec"] as? NSNumber)?.doubleValue
+                    ?? 60.0
+                stateLock.lock()
+                requestCount += 1
+                activeJobs += 1
+                stateLock.unlock()
+                defer {
+                    stateLock.lock()
+                    activeJobs -= 1
+                    stateLock.unlock()
+                }
+
+                let qKey = classifyExecQueueKey(workerArgs)
+                let q = queueFor(qKey)
+                var result: [String: Any] = [:]
+                q.sync {
+                    result = execTrustedWorker(selfPath: selfPath, args: workerArgs, timeoutSec: timeoutSec)
+                }
+                sendJSON(result)
+
+            default:
+                sendJSON(["ok": false, "error": "unknown op: \(op)"])
+            }
+        }
+    }
+    shutdownNow()
+}
+
+func emitJSONDict(_ d: [String: Any], exitCode: Int32 = 0) -> Never {
+    if let data = try? JSONSerialization.data(withJSONObject: d, options: [.sortedKeys]),
+       let s = String(data: data, encoding: .utf8) {
+        print(s)
+    } else {
+        print("{\"ok\":false,\"error\":\"json encode failed\"}")
+    }
+    fflush(stdout)
+    exit(exitCode)
+}
+
 // MARK: - 参数解析
 
 struct Args {
@@ -1359,6 +2603,31 @@ struct Args {
     var instance: Int?        // 多开实例索引（0-based，按 PID 升序）
     var pid: Int32?           // 直接指定 Gemini.app PID
     var spawn = false         // instances --spawn 启动新实例
+    var direct = false        // 跳过 server.sock 代理，直接在当前进程执行 AX
+    var sockPath: String?     // 自定义 server.sock 路径
+    var allowUntrusted = false // 仅调试用：允许在无 AX 权限时启动 server
+    // 网桥/文件桥可选增强参数
+    var bridgeEnabledOverride: Bool? = nil // --bridge / --no-bridge
+    var queue: String?        // --queue <dir|default>
+    var cmd: String?          // --cmd <shell cmd>
+    var cwd: String?          // --cwd <dir>
+    var url: String?          // --url <http url>
+    var method: String?       // --method GET|POST|...
+    var body: String?         // --body <str>
+    var outFile: String?      // --out <path>
+    var host: String?         // --host <ssh host>
+    var toAgent: String?      // --to <agent>
+    var fromAgent: String?    // --from <name>
+    var agentName: String?    // --agent <name>
+    var actionName: String?   // --action <bridge action>
+    var paramsJSON: String?   // --params <json object>
+    var ttlSec: Double?       // --ttl <sec>
+    var noClaim = false       // --no-claim
+    // watch / inbox 参数
+    var convIDArg: String?    // --conv-id <sidebar.conversation.c_...>
+    var ackID: String?        // --ack <watch_id>
+    var unackedOnly = false   // --unacked
+    var positionalRest: [String] = []
 
     /// 从原始参数里取 --key 的整数值
     func intArg(_ key: String) -> Int? {
@@ -1410,6 +2679,29 @@ func parseArgs() -> Args {
         case "--instance": a.instance = Int(val())
         case "--pid": a.pid = Int32(val())
         case "--spawn": a.spawn = true
+        case "--direct": a.direct = true
+        case "--sock": a.sockPath = val()
+        case "--allow-untrusted": a.allowUntrusted = true
+        case "--no-bridge": a.bridgeEnabledOverride = false
+        case "--bridge": a.bridgeEnabledOverride = true
+        case "--queue": a.queue = val()
+        case "--cmd": a.cmd = val()
+        case "--cwd": a.cwd = val()
+        case "--url": a.url = val()
+        case "--method": a.method = val()
+        case "--body": a.body = val()
+        case "--out": a.outFile = val()
+        case "--host": a.host = val()
+        case "--to": a.toAgent = val()
+        case "--from": a.fromAgent = val()
+        case "--agent": a.agentName = val()
+        case "--action": a.actionName = val()
+        case "--params": a.paramsJSON = val()
+        case "--ttl": a.ttlSec = Double(val())
+        case "--no-claim": a.noClaim = true
+        case "--conv-id": a.convIDArg = val()
+        case "--ack": a.ackID = val()
+        case "--unacked": a.unackedOnly = true
         case "--json": a.json = true
         case "-h", "--help": usage()
         case "--version", "-V": a.sub = "version"
@@ -1429,6 +2721,7 @@ func parseArgs() -> Args {
         a.sub = first
         positional.removeFirst()
     }
+    a.positionalRest = positional
     if a.text == nil, let p = positional.first { a.text = p }
     return a
 }
@@ -1438,12 +2731,23 @@ func usage() -> Never {
     gemini-ax — 无焦点驱动 Gemini 桌面客户端
 
     USAGE
+      gemini-ax server start|stop|status|restart    管理后台可信 Unix socket 服务器
       gemini-ax instances [--spawn]                 列出所有 Gemini 实例（或启动新实例）
       gemini-ax list [--query Q] [--limit N]        列出/过滤侧栏会话
       gemini-ax state                               当前状态（模式/模型/思考强度/是否生成中）
       gemini-ax switch --conv <标题|id>             切换会话
       gemini-ax read [--conv X] [--limit N] [--since C] [--detail minimal|normal|full] [--max-chars N]
       gemini-ax delete --conv <标题|id> [-y]        删除会话（-y 跳过二次确认；已知不生效，见 README）
+
+    ASYNC WAKEUP
+      gemini-ax send --text "..." --notify <agent>  发送后不等待，完成时自动唤醒该 agent
+      gemini-ax watch [list|add|tick|cancel]        查看/管理后台完成监听
+      gemini-ax inbox [--agent X] [--unacked] [--ack ID]  读取已投递的完成通知
+
+    BRIDGE（可选增强，默认开启）
+      gemini-ax bridge status|exec|http|ssh|bus|raw|gc
+      gemini-ax --no-bridge ...                     本次禁用网桥增强
+      gemini-ax config bridge on|off                持久化开关（~/.config/gemini-ax/config.json）
 
     TIMERS
       gemini-ax schedule --text "..." --every 30m [--conv X] [--mode task] [--instance N]
@@ -1477,7 +2781,7 @@ func usage() -> Never {
       --no-submit          只注入不发送
       --wait               发送后等待生成完成（ask 默认开启）
       --timeout <秒>       等待上限，默认 300
-      --notify <agent>     完成后通过 bridge bus 通知该 agent
+      --notify <agent>     完成后唤醒该 agent（send 为异步监听，ask 为完成时通知）
       --notify-mac         完成后发 macOS 本地通知
 
     MENTION
@@ -1504,8 +2808,351 @@ if args.sub == "version" {
     exit(0)
 }
 
-// 非单实例 AX 命令先分发：保证 daemon / schedule / unschedule / tick / instances 绝不误触主实例锁
+// 非单实例 AX 命令先分发：保证 server / daemon / schedule / unschedule / tick / instances 绝不误触主实例锁
+let resolvedSockPath = args.sockPath ?? defaultServerSockPath()
+
 switch args.sub {
+case "watch":
+    let wSub = (args.positionalRest.first ?? "list").lowercased()
+    switch wSub {
+    case "list":
+        let list = withWatchesLock { loadPendingWatchesUnlocked() }
+        let rows: [[String: Any]] = list.map { w in
+            var d: [String: Any] = [
+                "watch_id": w.id,
+                "pid": Int(w.pid),
+                "conv_id": w.convId,
+                "conversation": w.conversation,
+                "baseline_cursor": w.baselineCursor,
+                "status": w.status,
+                "seen_generating": w.seenGenerating,
+                "idle_streak": w.idleStreak,
+                "switched_away": w.switchedAway,
+                "delivery_attempts": w.deliveryAttempts,
+                "created_at": w.createdAt,
+                "max_wait_sec": Int(w.maxWaitSec),
+                "notify_mac": w.notifyMac
+            ]
+            if let a = w.notifyAgent { d["notify_agent"] = a }
+            if let e = w.lastError { d["last_error"] = e }
+            return d
+        }
+        emitJSONDict([
+            "ok": true,
+            "action": "watch",
+            "sub": "list",
+            "count": rows.count,
+            "watches": rows
+        ], exitCode: 0)
+    case "add":
+        guard args.notify != nil || args.notifyMac else {
+            fail(action: "watch", error: "usage: gemini-ax watch add --notify <agent> [--notify-mac] [--pid PID] [--conv-id ID] [--since CURSOR]")
+        }
+        let targetPID: Int32
+        if let p = args.pid {
+            targetPID = p
+        } else if let first = runningGeminiApps().first {
+            targetPID = first.processIdentifier
+        } else {
+            fail(action: "watch", error: "no running Gemini.app instance found (pass --pid)")
+        }
+        let w = registerWatch(
+            pid: targetPID,
+            convId: args.convIDArg ?? "",
+            conversation: args.conv ?? "",
+            baselineCursor: args.since ?? "",
+            promptPreview: args.text ?? "",
+            notifyAgent: args.notify,
+            notifyMac: args.notifyMac,
+            maxWaitSec: args.timeout != 300 ? args.timeout : 1800.0,
+            seenGenerating: false
+        )
+        emitJSONDict([
+            "ok": true,
+            "action": "watch",
+            "sub": "add",
+            "watch_id": w.id,
+            "pid": Int(w.pid),
+            "conv_id": w.convId,
+            "notify_agent": w.notifyAgent ?? "",
+            "notify_mac": w.notifyMac
+        ], exitCode: 0)
+    case "cancel":
+        guard let wid = args.id ?? (args.positionalRest.count >= 2 ? args.positionalRest[1] : nil), !wid.isEmpty else {
+            fail(action: "watch", error: "usage: gemini-ax watch cancel --id <watch_id>")
+        }
+        var removed = false
+        withWatchesLock {
+            var list = loadPendingWatchesUnlocked()
+            let before = list.count
+            list.removeAll { $0.id == wid }
+            removed = list.count < before
+            if removed { savePendingWatchesUnlocked(list) }
+        }
+        emitJSONDict(["ok": removed, "action": "watch", "sub": "cancel", "watch_id": wid, "removed": removed], exitCode: removed ? 0 : 1)
+    case "tick":
+        guard let selfPath = Bundle.main.executablePath ?? CommandLine.arguments.first else {
+            fail(action: "watch", error: "cannot resolve executable path")
+        }
+        let res = runWatchTick(selfPath: selfPath) { _, work in work() }
+        var payload = res
+        payload["action"] = "watch"
+        payload["sub"] = "tick"
+        emitJSONDict(payload, exitCode: 0)
+    default:
+        fail(action: "watch", error: "usage: gemini-ax watch <list|add|cancel|tick> ...")
+    }
+
+case "inbox":
+    if let ackId = args.ackID, !ackId.isEmpty {
+        let ok = ackLocalNotification(watchId: ackId)
+        emitJSONDict(["ok": ok, "action": "inbox", "acked": ok, "watch_id": ackId], exitCode: ok ? 0 : 1)
+    }
+    let agentFilter = args.agentName ?? args.notify
+    let items = loadLocalNotifications(agent: agentFilter, unackedOnly: args.unackedOnly, limit: args.limit > 0 ? args.limit : 20)
+    emitJSONDict([
+        "ok": true,
+        "action": "inbox",
+        "count": items.count,
+        "notifications": items
+    ], exitCode: 0)
+
+case "config":
+    let sub1 = (args.positionalRest.first ?? "show").lowercased()
+    var cfg = loadAppConfig()
+    switch sub1 {
+    case "show":
+        let eff = resolveBridgeConfig(args: args)
+        let hb = bridgeHeartbeat(queueDir: eff.queueDir)
+        emitJSONDict([
+            "ok": true,
+            "action": "config",
+            "config_path": appConfigPath(),
+            "bridge": [
+                "enabled": eff.enabled,
+                "available": hb.alive,
+                "queue_dir": eff.queueDir,
+                "extra_queues": eff.extraQueues,
+                "default_timeout_sec": Int(eff.defaultTimeoutSec),
+                "stale_outbox_ttl_sec": Int(eff.staleOutboxTTLSec)
+            ]
+        ], exitCode: 0)
+    case "bridge":
+        let sub2 = (args.positionalRest.count >= 2 ? args.positionalRest[1] : "show").lowercased()
+        if ["on", "true", "1", "enable"].contains(sub2) {
+            cfg.bridge.enabled = true
+            saveAppConfig(cfg)
+            emitJSONDict(["ok": true, "action": "config", "bridge_enabled": true, "config_path": appConfigPath()], exitCode: 0)
+        } else if ["off", "false", "0", "disable"].contains(sub2) {
+            cfg.bridge.enabled = false
+            saveAppConfig(cfg)
+            emitJSONDict(["ok": true, "action": "config", "bridge_enabled": false, "config_path": appConfigPath()], exitCode: 0)
+        } else if sub2 == "queue", args.positionalRest.count >= 3 {
+            cfg.bridge.queueDir = normalizeQueueAlias(args.positionalRest[2])
+            saveAppConfig(cfg)
+            emitJSONDict(["ok": true, "action": "config", "queue_dir": cfg.bridge.queueDir, "config_path": appConfigPath()], exitCode: 0)
+        } else {
+            fail(action: "config", error: "usage: gemini-ax config [show | bridge on|off | bridge queue <path|default>]")
+        }
+    default:
+        fail(action: "config", error: "usage: gemini-ax config [show | bridge on|off | bridge queue <path|default>]")
+    }
+
+case "bridge":
+    let bCfg = resolveBridgeConfig(args: args)
+    let bSub = (args.positionalRest.first ?? "status").lowercased()
+    if bSub == "status" {
+        let hb = bridgeHeartbeat(queueDir: bCfg.queueDir)
+        var payload: [String: Any] = [
+            "ok": true,
+            "action": "bridge",
+            "sub": "status",
+            "enabled": bCfg.enabled,
+            "available": hb.alive,
+            "queue_dir": bCfg.queueDir,
+            "extra_queues": bCfg.extraQueues,
+            "counts": bridgeQueueCounts(queueDir: bCfg.queueDir)
+        ]
+        if let info = hb.info {
+            payload["daemon"] = [
+                "pid": info["pid"] ?? 0,
+                "version": info["version"] ?? "",
+                "workers": info["workers"] ?? 0,
+                "jobs_handled": info["jobs_handled"] ?? 0,
+                "actions": info["actions"] ?? []
+            ]
+        }
+        emitJSONDict(payload, exitCode: 0)
+    }
+    guard bCfg.enabled else {
+        fail(action: "bridge", error: "bridge enhancement is disabled (re-enable via 'gemini-ax config bridge on' or --bridge)", code: "bridge_disabled")
+    }
+    let bTimeout = args.timeout != 300 ? args.timeout : bCfg.defaultTimeoutSec
+    switch bSub {
+    case "exec":
+        guard let cmd = args.cmd, !cmd.isEmpty else {
+            fail(action: "bridge", error: "usage: gemini-ax bridge exec --cmd '<shell>' [--cwd DIR] [--queue DIR]")
+        }
+        var params: [String: Any] = ["command": cmd]
+        if let cwd = args.cwd, !cwd.isEmpty { params["cwd"] = cwd }
+        let resp = bridgeSubmit(queueDir: bCfg.queueDir, action: "local_exec", params: params, timeoutSec: bTimeout)
+        emitJSONDict(resp, exitCode: (resp["ok"] as? Bool) == true ? 0 : 1)
+    case "http":
+        guard let url = args.url, !url.isEmpty else {
+            fail(action: "bridge", error: "usage: gemini-ax bridge http --url URL [--method GET] [--body STR] [--out FILE]")
+        }
+        var params: [String: Any] = ["url": url, "method": (args.method ?? "GET").uppercased()]
+        if let body = args.body { params["body"] = body }
+        if let outFile = args.outFile { params["out_file"] = outFile }
+        let resp = bridgeSubmit(queueDir: bCfg.queueDir, action: "http_request", params: params, timeoutSec: bTimeout)
+        emitJSONDict(resp, exitCode: (resp["ok"] as? Bool) == true ? 0 : 1)
+    case "ssh":
+        guard let host = args.host, !host.isEmpty, let cmd = args.cmd, !cmd.isEmpty else {
+            fail(action: "bridge", error: "usage: gemini-ax bridge ssh --host HOST --cmd '<cmd>'")
+        }
+        let resp = bridgeSubmit(queueDir: bCfg.queueDir, action: "ssh_exec", params: ["host": host, "command": cmd], timeoutSec: bTimeout)
+        emitJSONDict(resp, exitCode: (resp["ok"] as? Bool) == true ? 0 : 1)
+    case "bus":
+        let op = (args.positionalRest.count >= 2 ? args.positionalRest[1] : "status").lowercased()
+        switch op {
+        case "send":
+            guard let to = args.toAgent, !to.isEmpty else {
+                fail(action: "bridge", error: "usage: gemini-ax bridge bus send --to AGENT --text '...' [--from NAME] [--wait]")
+            }
+            let promptText = args.text ?? (args.positionalRest.count >= 3 ? args.positionalRest[2] : "")
+            guard !promptText.isEmpty else {
+                fail(action: "bridge", error: "missing --text for bus send")
+            }
+            var params: [String: Any] = [
+                "from": args.fromAgent ?? "gemini-ax",
+                "to": to,
+                "prompt": promptText,
+                "wait": args.wait
+            ]
+            if let cwd = args.cwd { params["cwd"] = cwd }
+            if args.wait { params["wait_sec"] = Int(bTimeout) }
+            let resp = bridgeSubmit(queueDir: bCfg.queueDir, action: "bus_send", params: params, timeoutSec: bTimeout)
+            emitJSONDict(resp, exitCode: (resp["ok"] as? Bool) == true ? 0 : 1)
+        case "recv":
+            guard let agent = args.agentName ?? args.toAgent, !agent.isEmpty else {
+                fail(action: "bridge", error: "usage: gemini-ax bridge bus recv --agent AGENT [--limit N] [--no-claim]")
+            }
+            let params: [String: Any] = [
+                "agent": agent,
+                "claim": !args.noClaim,
+                "limit": args.limit > 0 ? args.limit : 10
+            ]
+            let resp = bridgeSubmit(queueDir: bCfg.queueDir, action: "bus_recv", params: params, timeoutSec: min(30.0, bTimeout))
+            emitJSONDict(resp, exitCode: (resp["ok"] as? Bool) == true ? 0 : 1)
+        case "reply":
+            guard let mid = args.id, !mid.isEmpty else {
+                fail(action: "bridge", error: "usage: gemini-ax bridge bus reply --id MSG_ID --text '...' [--from NAME]")
+            }
+            let outText = args.text ?? ""
+            let params: [String: Any] = [
+                "message_id": mid,
+                "from": args.fromAgent ?? "gemini-ax",
+                "status": "completed",
+                "output": outText
+            ]
+            let resp = bridgeSubmit(queueDir: bCfg.queueDir, action: "bus_reply", params: params, timeoutSec: min(30.0, bTimeout))
+            emitJSONDict(resp, exitCode: (resp["ok"] as? Bool) == true ? 0 : 1)
+        default:
+            fail(action: "bridge", error: "usage: gemini-ax bridge bus <send|recv|reply> ...")
+        }
+    case "raw":
+        guard let act = args.actionName, !act.isEmpty else {
+            fail(action: "bridge", error: "usage: gemini-ax bridge raw --action NAME [--params '{...}'] [--queue DIR]")
+        }
+        var params: [String: Any] = [:]
+        if let pj = args.paramsJSON, !pj.isEmpty {
+            guard let d = pj.data(using: .utf8), let parsed = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else {
+                fail(action: "bridge", error: "invalid --params JSON object")
+            }
+            params = parsed
+        }
+        let resp = bridgeSubmit(queueDir: bCfg.queueDir, action: act, params: params, timeoutSec: bTimeout)
+        emitJSONDict(resp, exitCode: (resp["ok"] as? Bool) == true ? 0 : 1)
+    case "gc":
+        let ttl = args.ttlSec ?? bCfg.staleOutboxTTLSec
+        let resp = bridgeGC(queueDir: bCfg.queueDir, ttlSec: ttl, dryRun: args.dryRun)
+        emitJSONDict(resp, exitCode: 0)
+    default:
+        fail(action: "bridge", error: "usage: gemini-ax bridge <status|exec|http|ssh|bus|raw|gc> ...")
+    }
+
+case "server":
+    let cmd = (args.text ?? "status").lowercased()
+    switch cmd {
+    case "run":
+        runServerForeground(sockPath: resolvedSockPath, allowUntrusted: args.allowUntrusted)
+    case "start":
+        let r = startServerDetached(sockPath: resolvedSockPath)
+        if !r.ok {
+            fail(action: "server", error: r.error ?? "failed to start server", code: r.status)
+        }
+        var payload: [String: Any] = [
+            "ok": true,
+            "action": "server",
+            "status": r.status,
+            "sock": resolvedSockPath
+        ]
+        if let info = r.info {
+            if let pid = info["pid"] { payload["pid"] = pid }
+            if let tr = info["trusted"] { payload["trusted"] = tr }
+            if let up = info["uptime_sec"] { payload["uptime_sec"] = up }
+        }
+        emitJSONDict(payload, exitCode: 0)
+    case "status":
+        let bCfg = resolveBridgeConfig(args: args)
+        let hb = bridgeHeartbeat(queueDir: bCfg.queueDir)
+        if let info = pingServer(sockPath: resolvedSockPath, timeoutSec: 1.5) {
+            var payload = info
+            payload["action"] = "server"
+            payload["running"] = true
+            payload["bridge_enabled"] = bCfg.enabled
+            payload["bridge_available"] = hb.alive
+            emitJSONDict(payload, exitCode: 0)
+        } else {
+            emitJSONDict([
+                "ok": true,
+                "action": "server",
+                "running": false,
+                "sock": resolvedSockPath,
+                "caller_trusted": AXIsProcessTrusted(),
+                "bridge_enabled": bCfg.enabled,
+                "bridge_available": hb.alive
+            ], exitCode: 0)
+        }
+    case "stop":
+        let r = stopServer(sockPath: resolvedSockPath)
+        emitJSONDict([
+            "ok": r.ok,
+            "action": "server",
+            "status": r.status,
+            "sock": resolvedSockPath
+        ], exitCode: r.ok ? 0 : 1)
+    case "restart":
+        _ = stopServer(sockPath: resolvedSockPath)
+        let r = startServerDetached(sockPath: resolvedSockPath)
+        if !r.ok {
+            fail(action: "server", error: r.error ?? "failed to restart server", code: r.status)
+        }
+        var payload: [String: Any] = [
+            "ok": true,
+            "action": "server",
+            "status": "restarted",
+            "sock": resolvedSockPath
+        ]
+        if let info = r.info {
+            if let pid = info["pid"] { payload["pid"] = pid }
+            if let tr = info["trusted"] { payload["trusted"] = tr }
+        }
+        emitJSONDict(payload, exitCode: 0)
+    default:
+        fail(action: "server", error: "usage: gemini-ax server <start|stop|status|restart|run>")
+    }
+
 case "instances":
     var o = Out()
     o.action = "instances"
@@ -1589,6 +3236,62 @@ default:
     break
 }
 
+// 透明代理到后台可信服务器：解决无 AX 权限调用方（如 Electron/Antigravity/launchd）失败与并发排队问题
+let directEnv = ProcessInfo.processInfo.environment["GEMINI_AX_DIRECT"] == "1"
+if !args.direct && !directEnv {
+    var forwardArgs: [String] = []
+    let rawArgs = Array(CommandLine.arguments.dropFirst())
+    var fi = 0
+    while fi < rawArgs.count {
+        if rawArgs[fi] == "--sock" {
+            fi += 2
+            continue
+        }
+        forwardArgs.append(rawArgs[fi])
+        fi += 1
+    }
+    let proxyTimeout: Double = (args.sub == "ask" || args.wait) ? max(args.timeout + 30.0, 60.0) : 45.0
+    let reqPayload: [String: Any] = [
+        "op": "exec",
+        "args": forwardArgs,
+        "timeout_sec": proxyTimeout
+    ]
+
+    func emitProxied(_ resp: [String: Any]) -> Never {
+        let stdoutStr = resp["stdout"] as? String ?? ""
+        let stderrStr = resp["stderr"] as? String ?? ""
+        let exitCode = (resp["exit_code"] as? Int) ?? ((resp["ok"] as? Bool) == true ? 0 : 1)
+        if !stdoutStr.isEmpty {
+            _ = writeAllFD(STDOUT_FILENO, Data(stdoutStr.utf8))
+        }
+        if !stderrStr.isEmpty {
+            _ = writeAllFD(STDERR_FILENO, Data(stderrStr.utf8))
+        }
+        exit(Int32(exitCode))
+    }
+
+    if let resp = socketRequest(sockPath: resolvedSockPath, payload: reqPayload, timeoutSec: proxyTimeout + 5.0),
+       resp["stdout"] != nil {
+        emitProxied(resp)
+    }
+
+    // 服务器未运行：若当前进程有 AX 权限且未禁用自动拉起，则后台拉起可信服务器后走代理；
+    // 若当前进程无 AX 权限，则给出明确指引（绝不拉起无权限的废服务器）。
+    if !AXIsProcessTrusted() {
+        fail(action: args.sub,
+             error: "Accessibility permission not granted for the calling process, and gemini-ax server is not running. Start it once from a trusted Terminal: gemini-ax server start",
+             code: "server_not_running")
+    }
+    if ProcessInfo.processInfo.environment["GEMINI_AX_NO_AUTOSTART"] != "1" {
+        let started = startServerDetached(sockPath: resolvedSockPath)
+        if started.ok,
+           let resp = socketRequest(sockPath: resolvedSockPath, payload: reqPayload, timeoutSec: proxyTimeout + 5.0),
+           resp["stdout"] != nil {
+            emitProxied(resp)
+        }
+    }
+}
+
 let geminiApps = runningGeminiApps()
 guard !geminiApps.isEmpty else {
     fail(action: args.sub.isEmpty ? "init" : args.sub, error: "Gemini is not running")
@@ -1616,7 +3319,7 @@ let sysWide = AXUIElementCreateSystemWide()
 AXUIElementSetMessagingTimeout(sysWide, C.axTimeout)
 
 guard AXIsProcessTrusted() else {
-    fail(action: args.sub, error: "Accessibility permission not granted for the calling process")
+    fail(action: args.sub, error: "Accessibility permission not granted for the calling process", code: "permission_denied")
 }
 
 var out = Out()
@@ -1939,24 +3642,67 @@ case "send", "ask":
         }
         out.partial = true
         if !done {
+            out.conversation = withAXLock(action: args.sub) { axWindow().map { axStr($0, kAXTitleAttribute) } ?? "" }
+            let curCid = withAXLock(action: args.sub) { currentConvID() }
+            out.convID = curCid
+            if args.notify != nil || args.notifyMac {
+                let w = registerWatch(
+                    pid: app.processIdentifier,
+                    convId: curCid,
+                    conversation: out.conversation ?? "",
+                    baselineCursor: baselineCursor ?? "",
+                    promptPreview: text,
+                    notifyAgent: args.notify,
+                    notifyMac: args.notifyMac,
+                    maxWaitSec: max(1800.0, args.timeout),
+                    seenGenerating: true
+                )
+                out.watchID = w.id
+                out.error = "timeout waiting for completion; partial output captured; async watch registered (\(w.id))"
+            } else {
+                out.error = "timeout waiting for completion; partial output captured"
+            }
             out.ok = false
-            out.error = "timeout waiting for completion; partial output captured"
             out.emit()
         }
         if replyText.isEmpty { out.error = "no new visible transcript text (virtualized viewport may have scrolled)" }
     }
     out.conversation = withAXLock(action: args.sub) { axWindow().map { axStr($0, kAXTitleAttribute) } ?? "" }
+    let curCid = withAXLock(action: args.sub) { currentConvID() }
+    out.convID = curCid
 
-    // 完成通知
-    if let agent = args.notify {
-        let title = (out.conversation ?? "").replacingOccurrences(of: "Gemini – ", with: "")
-        let body = (out.text ?? "").prefix(500).description
-        _ = notifyViaBus(agent: agent, summary: body.isEmpty ? "(no text)" : body, convTitle: title)
-    }
-    if args.notifyMac {
-        let title = "Gemini 已完成"
-        let body = String((out.text ?? "").prefix(200))
-        notifyMacOS(title: title, body: body.isEmpty ? (out.conversation ?? "") : body)
+    // 完成通知：send (fire-and-forget) 注册异步监听由 server 完成后唤醒；ask 同步完成后立即持久化并去重投递
+    if !isAsk && !args.wait {
+        if args.notify != nil || args.notifyMac {
+            let w = registerWatch(
+                pid: app.processIdentifier,
+                convId: curCid,
+                conversation: out.conversation ?? "",
+                baselineCursor: baselineCursor ?? "",
+                promptPreview: text,
+                notifyAgent: args.notify,
+                notifyMac: args.notifyMac,
+                maxWaitSec: args.timeout != 300 ? args.timeout : 1800.0,
+                seenGenerating: false
+            )
+            out.watchID = w.id
+        }
+    } else if args.notify != nil || args.notifyMac {
+        let d = deliverWatchResult(
+            watchId: makeWatchID(),
+            pid: app.processIdentifier,
+            convId: curCid,
+            conversation: out.conversation ?? "",
+            promptPreview: text,
+            baselineCursor: baselineCursor ?? "",
+            replyCursor: out.cursor ?? "",
+            replyText: out.text ?? "",
+            notifyAgent: args.notify,
+            notifyMac: args.notifyMac,
+            createdAt: Date().timeIntervalSince1970 - (out.elapsedSec ?? 0),
+            emitMac: true
+        )
+        out.notificationPath = d.filePath
     }
 
     out.ok = true

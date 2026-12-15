@@ -244,6 +244,124 @@ func writeTempPromptFile(_ text: String) throws -> URL {
     return url
 }
 
+// MARK: - Unix Socket Client (gemini-ax server)
+
+func defaultServerSockPath() -> String {
+    if let env = ProcessInfo.processInfo.environment["GEMINI_AX_SOCK"], !env.isEmpty {
+        return (env as NSString).expandingTildeInPath
+    }
+    return (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-ax/server.sock")
+}
+
+func callServerSocket(args: [String], timeoutSec: Double) -> CLIRunResult? {
+    let sockPath = defaultServerSockPath()
+    guard FileManager.default.fileExists(atPath: sockPath) else { return nil }
+    signal(SIGPIPE, SIG_IGN)
+
+    var addr = sockaddr_un()
+    addr.sun_family = sa_family_t(AF_UNIX)
+    let pathBytes = Array(sockPath.utf8)
+    let maxLen = MemoryLayout.size(ofValue: addr.sun_path)
+    guard pathBytes.count < maxLen else { return nil }
+    withUnsafeMutableBytes(of: &addr.sun_path) { rawBuf in
+        rawBuf.initializeMemory(as: UInt8.self, repeating: 0)
+        for (i, b) in pathBytes.enumerated() {
+            rawBuf[i] = b
+        }
+    }
+    let addrLen = socklen_t(MemoryLayout.offset(of: \sockaddr_un.sun_path)! + pathBytes.count + 1)
+    addr.sun_len = UInt8(addrLen)
+
+    let fd = socket(AF_UNIX, SOCK_STREAM, 0)
+    guard fd >= 0 else { return nil }
+    defer { close(fd) }
+
+    var tv = timeval(tv_sec: Int(max(5.0, ceil(timeoutSec + 5.0))), tv_usec: 0)
+    setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+    let connRes = withUnsafePointer(to: &addr) { ptr -> Int32 in
+        ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+            connect(fd, sa, addrLen)
+        }
+    }
+    guard connRes == 0 else { return nil }
+
+    let payload: [String: Any] = [
+        "op": "exec",
+        "args": args,
+        "timeout_sec": timeoutSec
+    ]
+    guard var reqData = try? JSONSerialization.data(withJSONObject: payload, options: []) else { return nil }
+    reqData.append(0x0A)
+
+    let wroteAll = reqData.withUnsafeBytes { rawBuf -> Bool in
+        guard let base = rawBuf.baseAddress else { return true }
+        var sent = 0
+        while sent < reqData.count {
+            let n = Darwin.write(fd, base.advanced(by: sent), reqData.count - sent)
+            if n < 0 {
+                if errno == EINTR { continue }
+                return false
+            }
+            if n == 0 { return false }
+            sent += n
+        }
+        return true
+    }
+    guard wroteAll else { return nil }
+
+    var respData = Data()
+    var buf = [UInt8](repeating: 0, count: 4096)
+    while respData.count < 16 * 1024 * 1024 {
+        let n = Darwin.read(fd, &buf, buf.count)
+        if n < 0 {
+            if errno == EINTR { continue }
+            break
+        }
+        if n == 0 { break }
+        if let nl = buf[0..<n].firstIndex(of: 0x0A) {
+            respData.append(contentsOf: buf[0..<nl])
+            break
+        }
+        respData.append(contentsOf: buf[0..<n])
+    }
+    guard !respData.isEmpty,
+          let obj = try? JSONSerialization.jsonObject(with: respData) as? [String: Any] else {
+        return nil
+    }
+
+    let exitCode = Int32((obj["exit_code"] as? Int) ?? ((obj["ok"] as? Bool) == true ? 0 : 1))
+    let stdoutStr = obj["stdout"] as? String ?? ""
+    let stderrStr = obj["stderr"] as? String ?? ""
+    let timedOut = (obj["timed_out"] as? Bool) ?? false
+    return CLIRunResult(exitCode: exitCode, stdout: stdoutStr, stderr: stderrStr, timedOut: timedOut)
+}
+
+// MARK: - Optional Bridge Feature Toggle
+
+func isBridgeEnabled() -> Bool {
+    // Precedence: CLI flags > GEMINI_AX_BRIDGE env > ~/.config/gemini-ax/config.json > default (true)
+    let argv = CommandLine.arguments
+    if argv.contains("--no-bridge") { return false }
+    if argv.contains("--bridge") { return true }
+
+    if let env = ProcessInfo.processInfo.environment["GEMINI_AX_BRIDGE"]?
+        .trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !env.isEmpty {
+        if ["0", "false", "off", "no"].contains(env) { return false }
+        if ["1", "true", "on", "yes"].contains(env) { return true }
+    }
+
+    let cfgPath = (NSHomeDirectory() as NSString).appendingPathComponent(".config/gemini-ax/config.json")
+    if let data = try? Data(contentsOf: URL(fileURLWithPath: cfgPath)),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+       let bridge = obj["bridge"] as? [String: Any],
+       let enabled = bridge["enabled"] as? Bool {
+        return enabled
+    }
+    return true
+}
+
 // MARK: - Tool Definitions
 
 func toolDefinitions() -> [[String: Any]] {
@@ -285,7 +403,7 @@ func toolDefinitions() -> [[String: Any]] {
         "description": "Optional target Gemini.app process PID."
     ]
 
-    return [
+    var tools: [[String: Any]] = [
         [
             "name": "gemini_instances",
             "description": "List all running Gemini.app instances (index, pid, active, title), or spawn a new isolated instance (spawn: true) without stealing focus. Each instance has independent active conversation and per-PID locks.",
@@ -407,6 +525,14 @@ func toolDefinitions() -> [[String: Any]] {
                         "type": "boolean",
                         "description": "If true, populate the composer input without clicking Send."
                     ],
+                    "notify": [
+                        "type": "string",
+                        "description": "Optional agent name (e.g. 'agy', 'codex', 'claude') to wake up via bridge bus + local inbox once Gemini finishes generating. Returns a watch_id."
+                    ],
+                    "notify_mac": [
+                        "type": "boolean",
+                        "description": "If true, also send a macOS local notification when generation finishes."
+                    ],
                     "instance": instanceSchema,
                     "pid": pidSchema
                 ],
@@ -443,6 +569,14 @@ func toolDefinitions() -> [[String: Any]] {
                         "maximum": 1800,
                         "default": 300,
                         "description": "Max seconds to wait for completion (default 300)."
+                    ],
+                    "notify": [
+                        "type": "string",
+                        "description": "Optional agent name to notify on completion (and automatically register an async watch if ask times out while still generating)."
+                    ],
+                    "notify_mac": [
+                        "type": "boolean",
+                        "description": "If true, also send a macOS local notification on completion."
                     ],
                     "instance": instanceSchema,
                     "pid": pidSchema
@@ -507,6 +641,142 @@ func toolDefinitions() -> [[String: Any]] {
             ]
         ]
     ]
+
+    if isBridgeEnabled() {
+        let queueSchema: [String: Any] = [
+            "type": "string",
+            "description": "Optional file-queue alias ('default' -> /tmp/gemini_bridge) or absolute directory path."
+        ]
+        tools.append(contentsOf: [
+            [
+                "name": "bridge_status",
+                "description": "[Optional bridge enhancement] Check file-queue bridge status (enabled, daemon heartbeat liveness, queue inbox/outbox/processed counts).",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "queue": queueSchema
+                    ],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "bridge_exec",
+                "description": "[Optional bridge enhancement] Run a non-interactive host command via the atomic file-queue bridge (local_exec). Works even from sandboxed clients without AX permission.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "command": [
+                            "type": "string",
+                            "description": "Shell command string to execute on the unsandboxed host."
+                        ],
+                        "cwd": [
+                            "type": "string",
+                            "description": "Optional working directory."
+                        ],
+                        "queue": queueSchema,
+                        "timeout_sec": [
+                            "type": "integer",
+                            "minimum": 5,
+                            "maximum": 600,
+                            "default": 120,
+                            "description": "Timeout in seconds (default 120)."
+                        ]
+                    ],
+                    "required": ["command"],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "bridge_bus",
+                "description": "[Optional bridge enhancement] Peer-to-peer agent mailbox over the file-queue bridge (op: 'send' | 'recv' | 'reply') for coordinating with agy/codex/claude/gemini.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "op": [
+                            "type": "string",
+                            "enum": ["send", "recv", "reply"],
+                            "description": "Mailbox operation: 'send' a task, 'recv' pending messages, or 'reply' to a claimed message."
+                        ],
+                        "to": [
+                            "type": "string",
+                            "description": "Target agent name for op='send' (e.g. 'agy', 'codex', 'claude')."
+                        ],
+                        "agent": [
+                            "type": "string",
+                            "description": "Agent mailbox name for op='recv'."
+                        ],
+                        "message_id": [
+                            "type": "string",
+                            "description": "Message ID for op='reply'."
+                        ],
+                        "text": [
+                            "type": "string",
+                            "description": "Prompt text (for 'send') or reply output (for 'reply')."
+                        ],
+                        "from": [
+                            "type": "string",
+                            "description": "Optional sender name (default 'gemini-ax')."
+                        ],
+                        "cwd": [
+                            "type": "string",
+                            "description": "Optional working directory hint for 'send'."
+                        ],
+                        "wait": [
+                            "type": "boolean",
+                            "description": "For 'send': if true, wait for peer reply up to timeout_sec."
+                        ],
+                        "limit": [
+                            "type": "integer",
+                            "minimum": 1,
+                            "description": "For 'recv': max messages to return (default 10)."
+                        ],
+                        "no_claim": [
+                            "type": "boolean",
+                            "description": "For 'recv': peek without claiming."
+                        ],
+                        "queue": queueSchema,
+                        "timeout_sec": [
+                            "type": "integer",
+                            "minimum": 5,
+                            "maximum": 600,
+                            "default": 120,
+                            "description": "Timeout in seconds."
+                        ]
+                    ],
+                    "required": ["op"],
+                    "additionalProperties": false
+                ]
+            ],
+            [
+                "name": "bridge_raw",
+                "description": "[Optional bridge enhancement] Submit any raw file-queue action (e.g. http_request, ssh_exec, git_clone, gh_cli, agent_list, agent_run) directly to the bridge daemon.",
+                "inputSchema": [
+                    "type": "object",
+                    "properties": [
+                        "action": [
+                            "type": "string",
+                            "description": "Bridge action name (e.g. 'http_request', 'ssh_exec', 'gh_cli', 'agent_list')."
+                        ],
+                        "params": [
+                            "type": "object",
+                            "description": "JSON object of action parameters."
+                        ],
+                        "queue": queueSchema,
+                        "timeout_sec": [
+                            "type": "integer",
+                            "minimum": 5,
+                            "maximum": 600,
+                            "default": 120,
+                            "description": "Timeout in seconds (default 120)."
+                        ]
+                    ],
+                    "required": ["action"],
+                    "additionalProperties": false
+                ]
+            ]
+        ])
+    }
+    return tools
 }
 
 // MARK: - Tool Execution
@@ -567,17 +837,9 @@ func parseCLIJSON(_ stdout: String) -> [String: Any]? {
 }
 
 func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
-    let resolved = resolveCLIBinary()
-    guard let cliBin = resolved.path else {
-        return makeToolResult([
-            "ok": false,
-            "error": "gemini-ax CLI binary not found. Set GEMINI_AX_BIN or run 'make install'.",
-            "searched_paths": resolved.searched
-        ], isError: true)
-    }
-
     var cliArgs: [String] = []
     var timeoutSec: Double = 45.0
+    var bypassServerSocket = false
     var tempFileURL: URL?
     defer {
         if let url = tempFileURL {
@@ -738,6 +1000,12 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
             }
             timeoutSec = 60.0
         }
+        if let notifyAgent = stringArg(arguments, "notify") {
+            cliArgs += ["--notify", notifyAgent]
+        }
+        if boolArg(arguments, "notify_mac") {
+            cliArgs.append("--notify-mac")
+        }
         if let err = appendInstanceArgs(&cliArgs) { return err }
 
     case "gemini_new_chat":
@@ -771,11 +1039,88 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
         cliArgs = ["thinking", level]
         if let err = appendInstanceArgs(&cliArgs) { return err }
 
+    case "bridge_status":
+        bypassServerSocket = true
+        cliArgs = ["--direct", "bridge", "status"]
+        if let q = stringArg(arguments, "queue") { cliArgs += ["--queue", q] }
+        timeoutSec = 15.0
+
+    case "bridge_exec":
+        guard isBridgeEnabled() else {
+            return makeToolResult(["ok": false, "code": "bridge_disabled", "error": "Bridge enhancement is disabled."], isError: true)
+        }
+        guard let cmd = stringArg(arguments, "command") else {
+            return makeToolResult(["ok": false, "error": "Missing required parameter 'command'."], isError: true)
+        }
+        bypassServerSocket = true
+        cliArgs = ["--direct", "bridge", "exec", "--cmd", cmd]
+        if let cwd = stringArg(arguments, "cwd") { cliArgs += ["--cwd", cwd] }
+        if let q = stringArg(arguments, "queue") { cliArgs += ["--queue", q] }
+        let t = intArg(arguments, "timeout_sec") ?? 120
+        cliArgs += ["--timeout", String(t)]
+        timeoutSec = Double(t) + 15.0
+
+    case "bridge_bus":
+        guard isBridgeEnabled() else {
+            return makeToolResult(["ok": false, "code": "bridge_disabled", "error": "Bridge enhancement is disabled."], isError: true)
+        }
+        guard let op = stringArg(arguments, "op") else {
+            return makeToolResult(["ok": false, "error": "Missing required parameter 'op' (send|recv|reply)."], isError: true)
+        }
+        bypassServerSocket = true
+        cliArgs = ["--direct", "bridge", "bus", op]
+        if let to = stringArg(arguments, "to") { cliArgs += ["--to", to] }
+        if let agent = stringArg(arguments, "agent") { cliArgs += ["--agent", agent] }
+        if let mid = stringArg(arguments, "message_id") { cliArgs += ["--id", mid] }
+        if let text = stringArg(arguments, "text") { cliArgs += ["--text", text] }
+        if let from = stringArg(arguments, "from") { cliArgs += ["--from", from] }
+        if let cwd = stringArg(arguments, "cwd") { cliArgs += ["--cwd", cwd] }
+        if boolArg(arguments, "wait") { cliArgs.append("--wait") }
+        if let limit = intArg(arguments, "limit") { cliArgs += ["--limit", String(limit)] }
+        if boolArg(arguments, "no_claim") { cliArgs.append("--no-claim") }
+        if let q = stringArg(arguments, "queue") { cliArgs += ["--queue", q] }
+        let t = intArg(arguments, "timeout_sec") ?? 120
+        cliArgs += ["--timeout", String(t)]
+        timeoutSec = Double(t) + 15.0
+
+    case "bridge_raw":
+        guard isBridgeEnabled() else {
+            return makeToolResult(["ok": false, "code": "bridge_disabled", "error": "Bridge enhancement is disabled."], isError: true)
+        }
+        guard let act = stringArg(arguments, "action") else {
+            return makeToolResult(["ok": false, "error": "Missing required parameter 'action'."], isError: true)
+        }
+        bypassServerSocket = true
+        cliArgs = ["--direct", "bridge", "raw", "--action", act]
+        if let paramsObj = arguments["params"] as? [String: Any],
+           JSONSerialization.isValidJSONObject(paramsObj),
+           let data = try? JSONSerialization.data(withJSONObject: paramsObj, options: []),
+           let jsonStr = String(data: data, encoding: .utf8) {
+            cliArgs += ["--params", jsonStr]
+        }
+        if let q = stringArg(arguments, "queue") { cliArgs += ["--queue", q] }
+        let t = intArg(arguments, "timeout_sec") ?? 120
+        cliArgs += ["--timeout", String(t)]
+        timeoutSec = Double(t) + 15.0
+
     default:
         return makeToolResult(["ok": false, "error": "Unknown tool: \(name)"], isError: true)
     }
 
-    let run = runCLI(binary: cliBin, args: cliArgs, timeoutSec: timeoutSec)
+    let run: CLIRunResult
+    if !bypassServerSocket, let sockResult = callServerSocket(args: cliArgs, timeoutSec: timeoutSec) {
+        run = sockResult
+    } else {
+        let resolved = resolveCLIBinary()
+        guard let cliBin = resolved.path else {
+            return makeToolResult([
+                "ok": false,
+                "error": "gemini-ax server is not running and gemini-ax CLI binary was not found. Start the server ('gemini-ax server start') or set GEMINI_AX_BIN.",
+                "searched_paths": resolved.searched
+            ], isError: true)
+        }
+        run = runCLI(binary: cliBin, args: cliArgs, timeoutSec: timeoutSec)
+    }
 
     if run.timedOut {
         var payload: [String: Any] = [
@@ -864,9 +1209,9 @@ func handleRequest(_ req: [String: Any], mode: FramingMode) {
             ],
             "serverInfo": [
                 "name": "gemini-ax-mcp",
-                "version": "0.2.0"
+                "version": "0.2.3"
             ],
-            "instructions": "Controls native macOS Gemini.app in the background via gemini-ax without stealing focus. Token-saving defaults: gemini_read/gemini_ask default to detail='minimal' (assistant reply only) + max_chars=8000; gemini_list defaults to limit=20 (use query to filter). Pass 'since' with the returned 'cursor' for incremental reads (cursor_lost:true means viewport scrolled past anchor). Transcript is virtualized (partial:true). Use gemini_instances to inspect or spawn isolated Gemini.app instances (pass instance or pid to isolate background work)."
+            "instructions": "Controls native macOS Gemini.app in the background via gemini-ax without stealing focus. Connects directly to the trusted background Unix socket server (~/.config/gemini-ax/server.sock) when running so untrusted MCP hosts (e.g. Electron apps) work without TCC Accessibility permission; if you get server_not_running, ask the user to run 'gemini-ax server start' in a trusted Terminal. Token-saving defaults: gemini_read/gemini_ask default to detail='minimal' (assistant reply only) + max_chars=8000; gemini_list defaults to limit=20 (use query to filter). Pass 'since' with the returned 'cursor' for incremental reads (cursor_lost:true means viewport scrolled past anchor). Transcript is virtualized (partial:true). Use gemini_instances to inspect or spawn isolated Gemini.app instances (pass instance or pid to isolate background work). Optional file-queue bridge enhancement (bridge_status/bridge_exec/bridge_bus/bridge_raw) is enabled by default and can be toggled off via 'gemini-ax config bridge off' or GEMINI_AX_BRIDGE=0."
         ]
         writeFrame(makeResultResponse(id: id, result: result), mode: mode)
 
@@ -890,6 +1235,7 @@ func handleRequest(_ req: [String: Any], mode: FramingMode) {
     }
 }
 
+signal(SIGPIPE, SIG_IGN)
 let reader = StdioReader()
 while let frame = reader.nextFrame() {
     guard let obj = try? JSONSerialization.jsonObject(with: frame.payload) as? [String: Any] else {
