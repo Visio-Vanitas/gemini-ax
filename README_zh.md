@@ -10,7 +10,7 @@
 
 Gemini 桌面端没有 AppleScript 字典、没有本地 HTTP 端口、deep link 不支持注入文本。`gemini-ax` 把 macOS Accessibility 封装为：
 
-1. **单文件 Swift CLI（`gemini-ax`）**：统一单行 JSON 输出、游标增量读取、多开实例隔离、定时任务、异步完成监听与可选文件队列网桥。
+1. **零依赖 Swift CLI（`gemini-ax`）**：统一单行 JSON 输出、游标增量读取、多开实例隔离、定时任务、异步完成监听与可选文件队列网桥。
 2. **贴近 Codex 风格的 MCP server（`gemini-ax-mcp`）**：默认仅暴露 `gemini` / `gemini-reply` / `gemini-recommend` 三个核心工具，大幅降低工具 schema token 开销并减少模型选错工具的概率；每次发送**强制要求指定会话目标**（既有 `conversationId`/`threadId`、`new_chat: true` 或 `current: true`），防止提示词误发到别的会话。
 3. **后台受信任 Unix socket 代理（`gemini-ax server`）**：让无 macOS 辅助功能（TCC）权限的 Electron MCP 宿主或沙箱进程安全调用 Gemini。
 
@@ -24,7 +24,7 @@ make build              # 编译 cli/gemini-ax、mcp/gemini-ax-mcp 与 probe/axp
 
 需要在「系统设置 → 隐私与安全性 → 辅助功能」中授权启动 `gemini-ax server start` 的终端或宿主进程。
 
-## MCP Server（默认 Codex 风格双工具门面）
+## MCP Server（默认 Codex 风格 3 工具门面）
 
 将 `~/.local/bin/gemini-ax-mcp` 注册为 stdio MCP server 即可接入 Claude Code、Codex 或其他 MCP 客户端。
 
@@ -101,8 +101,26 @@ gemini-ax bridge status|exec|http|ssh|bus|raw|gc
 - **全程不抢焦点**：仅用 `AXUIElement` 读写，绝不调用 `activate()`；所有动作回读验证。
 - **分区域有界遍历**：跳过侧栏避免全树退化，统一设置 messaging timeout 与双层 `flock` 并发保护。
 - **转录区虚拟化**：`read` / `ask` 仅覆盖当前视口内节点（`partial: true`），建议配合 `--since <cursor>` 增量读取。
-- 详细控件契约与踩坑记录见 `docs/CONTROLS.md`，Agent 接入指南见 `docs/INTEGRATION.md`。
+- 详细架构与模块划分见 `docs/ARCHITECTURE.md`，控件契约与踩坑记录见 `docs/CONTROLS.md`，Agent 接入指南见 `docs/INTEGRATION.md`。
+
+## 目录结构
+
+```
+gemini-ax/
+├── cli/                     # CLI 多文件源码（Core/AXBase/Conversation/Controls/Messaging/Bridge/WatchInbox/Schedule/Server/Args/main）
+├── mcp/                     # MCP server 多文件源码（Transport/Client/Tools/Executor/main）
+├── probe/axprobe.swift      # 控件探查器
+├── docs/
+│   ├── ARCHITECTURE.md      # 架构、模块划分、锁模型与异步监听说明
+│   ├── CONTROLS.md          # 控件契约与踩坑记录
+│   ├── INTEGRATION.md       # Agent 接入指南
+│   └── controls.json        # 机器可读控件快照
+├── Makefile
+├── LICENSE                  # MIT
+├── README.md
+└── README_zh.md
+```
 
 ## 版本与协议
 
-当前 **v0.3.0**。采用 [MIT License](LICENSE) 开源。
+当前 **v0.4.0**。采用 [MIT License](LICENSE) 开源。

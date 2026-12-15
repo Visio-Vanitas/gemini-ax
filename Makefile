@@ -11,10 +11,10 @@ build-probe:
 	cd probe && swiftc -O axprobe.swift -o axprobe
 
 build-cli:
-	cd cli && swiftc -O gemini-ax.swift -o gemini-ax
+	cd cli && swiftc -O *.swift -o gemini-ax
 
 build-mcp:
-	cd mcp && swiftc -O gemini-ax-mcp.swift -o gemini-ax-mcp
+	cd mcp && swiftc -O *.swift -o gemini-ax-mcp
 
 install: build-cli build-mcp
 	@mkdir -p $(PREFIX)

@@ -8,7 +8,7 @@ Zero-dependency macOS CLI & MCP server for driving the native **Google Gemini** 
 
 The native macOS Gemini app exposes no AppleScript dictionary, no local HTTP API, and no deep-link text injection. `gemini-ax` wraps macOS Accessibility into:
 
-1. **A single-file Swift CLI (`gemini-ax`)** with structured JSON output, cursor-based incremental reads, multi-instance isolation, scheduling, async completion watches, and an optional file-queue bridge.
+1. **A zero-dependency Swift CLI (`gemini-ax`)** with structured JSON output, cursor-based incremental reads, multi-instance isolation, scheduling, async completion watches, and an optional file-queue bridge.
 2. **A Codex-style MCP server (`gemini-ax-mcp`)** that exposes a clean tool surface (`gemini`, `gemini-reply`, `gemini-recommend`) by default so coding agents can delegate to Gemini with minimal tool-schema token overhead. A conversation target is **required** on every send (existing `conversationId`/`threadId`, `new_chat: true`, or `current: true`) so prompts never land in the wrong conversation by accident.
 3. **A trusted background Unix socket proxy (`gemini-ax server`)** so sandboxed or Electron-based MCP hosts without macOS Accessibility (TCC) permission can drive Gemini safely.
 
@@ -101,10 +101,27 @@ Toggle precedence: `--no-bridge` / `--bridge` > `GEMINI_AX_BRIDGE=0|1` > `~/.con
 
 ```
 gemini-ax/
-├── cli/gemini-ax.swift      # Single-file Swift CLI + server + watch + optional bridge
-├── mcp/gemini-ax-mcp.swift  # Single-file stdio MCP server (Codex-style 2-tool default)
+├── cli/                     # Zero-dependency Swift CLI (compiled via `swiftc -O cli/*.swift`)
+│   ├── main.swift           # Entry point & subcommand router
+│   ├── Core.swift           # Constants, dual-layer flock, JSON output
+│   ├── AXBase.swift         # AXUIElement primitives & multi-instance
+│   ├── Conversation.swift   # Sidebar list/switch/recommend & conv-model map
+│   ├── Controls.swift       # Mode / model / thinking controls
+│   ├── Messaging.swift      # Inject, submit, waitIdle & virtualized transcript
+│   ├── Bridge.swift         # Optional atomic file-queue bridge client
+│   ├── WatchInbox.swift     # Async completion watch, bus wake-up & local inbox
+│   ├── Schedule.swift       # Fork-only timer scheduler
+│   ├── Server.swift         # Trusted Unix socket proxy + watcher loop
+│   └── Args.swift           # CLI flag parser & usage
+├── mcp/                     # Zero-dependency stdio MCP server (`swiftc -O mcp/*.swift`)
+│   ├── main.swift           # JSON-RPC 2.0 router & event loop
+│   ├── Transport.swift      # Newline / Content-Length stdio framing
+│   ├── Client.swift         # Socket/CLI client & feature toggles
+│   ├── Tools.swift          # Codex-style 3-tool default + full/legacy schemas
+│   └── Executor.swift       # Argument validation & tool execution
 ├── probe/axprobe.swift      # Accessibility tree inspector
 ├── docs/
+│   ├── ARCHITECTURE.md      # Module layout, data flow, lock & watch design
 │   ├── CONTROLS.md          # Gemini.app AX control contract & pitfalls
 │   ├── INTEGRATION.md       # Agent integration guide
 │   └── controls.json        # Machine-readable control snapshot
@@ -116,4 +133,4 @@ gemini-ax/
 
 ## Version & License
 
-**v0.3.0** — Tested on Gemini 1.153.4.1690 / macOS. Released under the [MIT License](LICENSE).
+**v0.4.0** — Tested on Gemini 1.153.4.1690 / macOS. Released under the [MIT License](LICENSE).
