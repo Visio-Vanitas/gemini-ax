@@ -125,15 +125,33 @@ gemini-ax tick --dry-run              # 手动跑一次到期任务
 AX RPC 在 Gemini 主线程串行处理，多进程并发会互相阻塞。
 调度器到点后 fork 一个一次性 `ask` 子进程执行，跑完即退。
 
-## 完成通知
+## 完成通知 / 异步唤醒
+
+`--notify <agent>` 让「提问的 agent」在 Gemini 答完后被唤醒，而不必阻塞等待。
 
 ```bash
-gemini-ax ask --conv "X" --text "分析数据" --notify-mac      # 系统通知
-gemini-ax ask --conv "X" --text "分析数据" --notify claude    # 通知另一个 agent
+# fire-and-forget：立刻返回 watch_id，答完自动投递
+gemini-ax send --conv "X" --text "分析数据" --notify claude
+# -> {"watch_id":"w_...","cursor":"..."}
+
+# 同步问：正常完成时立即通知；超时也会自动转成异步监听，答案不会丢
+gemini-ax ask --conv "X" --text "..." --notify claude --timeout 30
+
+# 取结果
+gemini-ax watch                 # 待完成监听列表
+gemini-ax inbox --agent claude  # 已投递通知（含全文）
+gemini-ax inbox --ack w_...     # 确认
 ```
 
-`--notify <agent>` 依赖 `/tmp/gemini_bridge`，消息进入该 agent 的 bus 队列，
-对方用 `bus-rec` 读取即可，无需轮询。
+投递是**双层**的：
+
+1. **bridge bus 推送**（主）——目标 agent 离线时消息留在邮箱，上线 `bus recv` 即可取到
+2. **本地收件箱**（兜底）——`~/.config/gemini-ax/notifications/<watch_id>.json` 保留未截断全文，
+   即使网桥被关闭也能用 `inbox` 拉取
+
+细节：bus 正文上限 4000 字符（超出截断并给 `full_result` 路径）；按
+`(agent|conversation|cursor)` 去重；bus 发送失败按 5s/15s/45s/120s/300s 退避重试；
+默认最长监听 1800s。若用户切走了会话，watch 会标记 `switched_away` 并暂停，不会抢回会话。
 
 ## 调用 MCP 连接器（让 Gemini 真正干活）
 
