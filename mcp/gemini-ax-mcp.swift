@@ -353,7 +353,7 @@ func toolDefinitions() -> [[String: Any]] {
         ],
         [
             "name": "gemini_read",
-            "description": "Read visible transcript from the current (or specified) conversation. Defaults to detail='minimal' (last assistant reply only) and max_chars=8000 for token efficiency. Pass 'since' (cursor from prior read/ask/send) to fetch only new turns. Transcript is virtualized (partial: true).",
+            "description": "Read visible transcript from the current (or specified) conversation. Defaults to detail='minimal' (last assistant reply only) and max_chars=8000 for token efficiency. Pass 'since' (cursor from prior read/ask/send) to fetch only new turns. With detail='full', collapsed thinking blocks report thinking_collapsed:true without clicking UI; pass expand_thinking:true to temporarily expand collapsed thinking sections, read them, and restore collapsed state. Transcript is virtualized (partial: true).",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -362,6 +362,10 @@ func toolDefinitions() -> [[String: Any]] {
                         "description": "Optional conversation id or title to switch to before reading."
                     ],
                     "detail": detailSchema,
+                    "expand_thinking": [
+                        "type": "boolean",
+                        "description": "If true, temporarily AXPress collapsed thinking toggles (up to 6 in scope) to read thinking steps, then restore collapsed state. Acquires session lock; auto-selects detail='full' when detail is omitted."
+                    ],
                     "since": [
                         "type": "string",
                         "description": "Optional cursor from a prior read/ask/send to return only newer turns."
@@ -638,11 +642,15 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
         if let conv = stringArg(arguments, "conv") {
             cliArgs += ["--conv", conv]
         }
-        let detail = stringArg(arguments, "detail") ?? "minimal"
+        let expandThinking = boolArg(arguments, "expand_thinking")
+        let detail = stringArg(arguments, "detail") ?? (expandThinking ? "full" : "minimal")
         guard validDetails.contains(detail) else {
             return makeToolResult(["ok": false, "error": "Invalid 'detail': \(detail). Expected minimal|normal|full."], isError: true)
         }
         cliArgs += ["--detail", detail]
+        if expandThinking {
+            cliArgs.append("--expand-thinking")
+        }
         if let since = stringArg(arguments, "since") {
             cliArgs += ["--since", since]
         }

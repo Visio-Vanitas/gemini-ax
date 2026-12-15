@@ -28,7 +28,9 @@ make build-cli          # 只编译，产出 cli/gemini-ax
 gemini-ax state                          # 当前模式/模型/思考强度/是否生成中
 gemini-ax list                           # 列出侧栏会话
 gemini-ax switch --conv "标题或id"       # 切换会话
-gemini-ax read [--limit N] [--md] [--with-thinking]   # 读取转录（按轮次分块）
+gemini-ax read [--detail minimal|normal|full] [--since CURSOR] [--limit N] [--md]
+                                               # 读取转录（按轮次分块，支持增量游标）
+gemini-ax instances [--spawn]                  # 列出 Gemini 实例 / 新开一个独立实例
 
 gemini-ax new-chat [--mode task]         # 新建会话（可同时切 Task 模式）
 gemini-ax mode task|chat                 # 切换 Chat/Task
@@ -76,6 +78,23 @@ gemini-ax unschedule --id <id>                 # 删除定时任务
 - `summary`: 助手回复的简短摘要（可缺省）
 - 加 `--md` 输出 Markdown 分块（`### User` / `### Assistant` / `<details>Thinking...`）
 - 加 `--with-thinking` 才会包含 `thinking` 字段（推理步骤数组）——默认省略以省 token
+- `--detail minimal|normal|full` 控制信息量（默认 normal）
+- `--since <cursor>` 只返回该游标之后新增的 turns（游标来自上次输出；若视口滚动导致锚点丢失会置 `cursor_lost: true` 并回退全量）
+- `--max-chars N` 对过长文本做尾部保留截断
+
+### 多实例
+
+Gemini 支持多开（`NSWorkspace.OpenConfiguration.createsNewApplicationInstance`）。
+每个实例有独立的活跃会话与 per-PID 锁：
+
+```bash
+gemini-ax instances                 # 列出所有实例（index / pid / active / title）
+gemini-ax instances --spawn         # 后台新开一个独立实例（不抢焦点）
+gemini-ax state --instance 1        # 操作第 2 个实例
+gemini-ax ask --pid 12345 ...       # 按 pid 指定实例
+```
+
+用于把定时任务或 agent 调用隔离在一个专用实例，避免和用户抢活跃会话。
 
 输出统一为单行 JSON：
 
@@ -177,10 +196,10 @@ make build-probe
 
 ## 版本
 
-当前 **v0.1.0**。针对 Gemini 1.153.4.1690 / macOS 27.2.0 实测。UI 改版后请重新运行
+当前 **v0.2.0**。针对 Gemini 1.153.4.1690 / macOS 27.2.0 实测。UI 改版后请重新运行
 `make controls && make json` 并更新 `docs/CONTROLS.md`。
 
-### 待办（v0.2）
+### 待办（v0.3）
 
 - 会话删除（Delete 菜单项不响应 AX 动作，需另找通道）
 - 思考强度在部分模型上不显示选项

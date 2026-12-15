@@ -702,6 +702,20 @@ struct Turn {
     var text: String          // 正文（用户输入或助手回复）
     var summary: String       // 助手的简短摘要（AXHeading 里的标题）；用户行为空
     var thinking: [String]    // 思考步骤（如果该行有可展开的思考区）
+    var thinkingCollapsed: Bool = false  // 该行存在折叠态思考按钮（未展开时 AX 树无步骤文本）
+}
+
+/// 定位转录容器（含 AXRow 的最内层 AXGroup）
+func findTranscriptContainer() -> AXUIElement? {
+    guard let w = axMainPane() else { return nil }
+    var tx: AXUIElement?
+    func findTx(_ el: AXUIElement, _ d: Int) {
+        if d > 14 || tx != nil { return }
+        for c in axChildren(el) where axStr(c, kAXRoleAttribute) == "AXRow" { tx = el; return }
+        for c in axChildren(el) { findTx(c, d + 1) }
+    }
+    findTx(w, 0)
+    return tx ?? findTranscriptFallback(w)
 }
 
 /// 读取转录区并按轮次分块。
@@ -713,16 +727,7 @@ struct Turn {
 ///     └─ AXButton(v=Collapsed|Expanded) + 兄弟 AXGroup(AXStaticText...)   思考步骤
 func readTurns(dedup: Bool = true, maxDepth: Int = 24, maxNodes: Int = 1500) -> [Turn] {
     withAXLock(action: "read") {
-        guard let w = axMainPane() else { return [] }
-        // 定位转录容器：含 AXRow 的最内层 AXGroup
-        var tx: AXUIElement?
-        func findTx(_ el: AXUIElement, _ d: Int) {
-            if d > 14 || tx != nil { return }
-            for c in axChildren(el) where axStr(c, kAXRoleAttribute) == "AXRow" { tx = el; return }
-            for c in axChildren(el) { findTx(c, d + 1) }
-        }
-        findTx(w, 0)
-        guard let container = tx ?? findTranscriptFallback(w) else { return [] }
+        guard let container = findTranscriptContainer() else { return [] }
 
         var turns: [Turn] = []
         var visited = 0
@@ -732,6 +737,7 @@ func readTurns(dedup: Bool = true, maxDepth: Int = 24, maxNodes: Int = 1500) -> 
             var bodyParts: [String] = []
             var thinking: [String] = []
             var seenThinkingBtn = false
+            var hasCollapsedThinking = false
             // 去重只在本 row 内生效：跨 row 的相同文本是不同轮次（例如连续两次都回复 "OK"）
             var rowSeen = Set<String>()
 
@@ -754,7 +760,10 @@ func readTurns(dedup: Bool = true, maxDepth: Int = 24, maxNodes: Int = 1500) -> 
                 }
                 if role == "AXButton" {
                     let v = axStr(el, kAXValueAttribute)
-                    if v == "Collapsed" || v == "Expanded" { seenThinkingBtn = true }
+                    if v == "Collapsed" || v == "Expanded" {
+                        seenThinkingBtn = true
+                        if v == "Collapsed" { hasCollapsedThinking = true }
+                    }
                     return
                 }
                 if role == "AXGroup" && seenThinkingBtn {
@@ -784,22 +793,75 @@ func readTurns(dedup: Bool = true, maxDepth: Int = 24, maxNodes: Int = 1500) -> 
             switch true {
             case !thinking.isEmpty:
                 // 有思考步骤 -> 一定是助手行
-                turns.append(Turn(role: "assistant", text: body, summary: heading, thinking: thinking))
+                turns.append(Turn(role: "assistant", text: body, summary: heading, thinking: thinking, thinkingCollapsed: false))
             case body.isEmpty && !heading.isEmpty:
-                // 只有 heading 没有正文 -> 用户输入
-                turns.append(Turn(role: "user", text: heading, summary: "", thinking: []))
+                // 只有 heading 没有正文 -> 若有折叠思考按钮仍为助手行，否则用户输入
+                if hasCollapsedThinking {
+                    turns.append(Turn(role: "assistant", text: "", summary: heading, thinking: [], thinkingCollapsed: true))
+                } else {
+                    turns.append(Turn(role: "user", text: heading, summary: "", thinking: []))
+                }
             case !body.isEmpty && heading == body:
                 // 用户输入同时出现在 heading 和正文里
                 turns.append(Turn(role: "user", text: body, summary: "", thinking: []))
             case !body.isEmpty:
                 // 助手回复（heading 是简短摘要）
-                turns.append(Turn(role: "assistant", text: body, summary: heading, thinking: []))
+                turns.append(Turn(role: "assistant", text: body, summary: heading, thinking: [], thinkingCollapsed: hasCollapsedThinking))
             default:
                 break
             }
         }
         return turns
     }
+}
+
+/// 显式展开目标行的折叠思考按钮 → 读取 → 还原折叠态（调用方需先持 session.lock）。
+/// 限制最多展开 maxExpand 个按钮以控制延迟与布局抖动。
+func readTurnsWithExpand(limit: Int, maxExpand: Int = 6) -> [Turn] {
+    let collapsedButtons: [AXUIElement] = withAXLock(action: "read") {
+        guard let container = findTranscriptContainer() else { return [] }
+        var rows = axChildren(container).filter { axStr($0, kAXRoleAttribute) == "AXRow" }
+        if limit > 0, rows.count > limit { rows = Array(rows.suffix(limit)) }
+        var btns: [AXUIElement] = []
+        for row in rows {
+            func findCollapsed(_ el: AXUIElement, _ d: Int) {
+                if d > 8 || btns.count >= maxExpand { return }
+                if axStr(el, kAXRoleAttribute) == "AXButton", axStr(el, kAXValueAttribute) == "Collapsed" {
+                    btns.append(el)
+                    return
+                }
+                for c in axChildren(el) { findCollapsed(c, d + 1) }
+            }
+            findCollapsed(row, 0)
+        }
+        return btns
+    }
+
+    var expanded: [AXUIElement] = []
+    for btn in collapsedButtons {
+        let ok: Bool = withAXLock(action: "read") {
+            _ = press(btn, attempts: 2)
+            return true
+        }
+        if ok { expanded.append(btn) }
+        usleep(180_000)
+    }
+    if !expanded.isEmpty {
+        usleep(350_000) // 等 WKWebView 渲染展开后的思考步骤节点
+    }
+
+    let turns = readTurns()
+
+    // 尽力还原我们展开过的按钮，避免在用户窗口留下大片展开的思考区
+    for btn in expanded.reversed() {
+        withAXLock(action: "read") {
+            if axStr(btn, kAXValueAttribute) == "Expanded" {
+                _ = press(btn, attempts: 1)
+            }
+        }
+        usleep(100_000)
+    }
+    return turns
 }
 
 /// 退化路径：找不到 AXRow 时返回 nil，由调用方回退到扁平文本
@@ -1289,6 +1351,7 @@ struct Args {
     var interval: Int = 60
     var md = false
     var withThinking = false
+    var expandThinking = false // 显式展开折叠思考按钮并读取后还原
     var detail: String?       // minimal | normal | full
     var since: String?        // 增量读取游标（上次 read/ask 返回的 cursor）
     var maxChars: Int = 0     // 字符预算上限（超限截断保留尾部）
@@ -1339,6 +1402,7 @@ func parseArgs() -> Args {
         case "--interval": a.interval = Int(val()) ?? 60
         case "--md": a.md = true
         case "--with-thinking": a.withThinking = true
+        case "--expand-thinking": a.expandThinking = true
         case "--detail": a.detail = val().lowercased()
         case "--since": a.since = val()
         case "--max-chars": a.maxChars = Int(val()) ?? 0
@@ -1613,11 +1677,13 @@ case "read":
     if let detail = args.detail, !["minimal", "normal", "full"].contains(detail) {
         fail(action: "read", error: "invalid --detail '\(detail)' (expected minimal|normal|full)")
     }
-    if let q = args.conv {
+    if args.conv != nil || args.expandThinking {
         acquireSessionLock(action: "read")
+    }
+    if let q = args.conv {
         guard switchConversation(q) else { fail(action: "read", error: "conversation not found: \(q)") }
     }
-    let allTurns = readTurns()
+    let allTurns = args.expandThinking ? readTurnsWithExpand(limit: args.limit) : readTurns()
     if let lastTurn = allTurns.last { out.cursor = turnCursor(lastTurn) }
     let sliced = applySince(allTurns, since: args.since)
     var turns = sliced.turns
@@ -1639,7 +1705,7 @@ case "read":
         out.text = t.text
         if t.truncated { out.truncated = true; out.totalChars = t.totalChars }
     } else {
-        let includeThinking = args.withThinking || args.detail == "full"
+        let includeThinking = args.withThinking || args.expandThinking || args.detail == "full"
         let includeSummary = (args.detail == nil || args.detail == "full")
         var remaining = args.maxChars
         var anyTruncated = false
@@ -1664,7 +1730,13 @@ case "read":
             }
             var d: [String: Any] = ["role": turn.role, "text": txt]
             if includeSummary && !turn.summary.isEmpty { d["summary"] = turn.summary }
-            if includeThinking && !turn.thinking.isEmpty { d["thinking"] = capThinkingSteps(turn.thinking) }
+            if includeThinking {
+                if !turn.thinking.isEmpty {
+                    d["thinking"] = capThinkingSteps(turn.thinking)
+                } else if turn.thinkingCollapsed {
+                    d["thinking_collapsed"] = true
+                }
+            }
             built.append(d)
         }
         out.turns = built.reversed()
