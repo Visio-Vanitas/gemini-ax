@@ -438,7 +438,7 @@ func toolDefinitions() -> [[String: Any]] {
     let simpleTools: [[String: Any]] = [
         [
             "name": "gemini",
-            "description": "Start a new Gemini.app conversation (or reuse conversationId/threadId) in the background without stealing focus, wait for the reply, and return threadId, conversationId, and content. Pass async:true for fire-and-forget (optionally with notify).",
+            "description": "Send a prompt to Gemini.app in the background without stealing focus and wait for the reply. A conversation target is REQUIRED: pass conversationId/threadId to reuse an existing conversation, or new_chat:true to start a new one (or current:true to explicitly target the active conversation). Returns threadId, conversationId, and content. Use gemini-recommend to find the right conversationId first. Pass async:true for fire-and-forget (optionally with notify).",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -448,11 +448,19 @@ func toolDefinitions() -> [[String: Any]] {
                     ],
                     "conversationId": [
                         "type": "string",
-                        "description": "Optional existing conversation ID (sidebar.conversation.c_... or c_...) or title to reuse instead of starting a new chat."
+                        "description": "Existing conversation ID (sidebar.conversation.c_... or c_...) or exact title to reuse. Required unless new_chat:true or current:true."
                     ],
                     "threadId": [
                         "type": "string",
                         "description": "Alias for conversationId."
+                    ],
+                    "new_chat": [
+                        "type": "boolean",
+                        "description": "If true, start a new conversation. Mutually exclusive with conversationId/threadId and current."
+                    ],
+                    "current": [
+                        "type": "boolean",
+                        "description": "If true, explicitly send to the currently active conversation (use only when the user asked to continue it)."
                     ],
                     "model": modelSchema,
                     "mode": modeSchema,
@@ -513,7 +521,31 @@ func toolDefinitions() -> [[String: Any]] {
                     "instance": instanceSchema,
                     "pid": pidSchema
                 ],
-                "required": ["prompt"],
+                "required": ["prompt", "threadId"],
+                "additionalProperties": false
+            ]
+        ],
+        [
+            "name": "gemini-recommend",
+            "description": "Recommend existing Gemini.app conversations for a prompt/query (title token overlap + recency). Call this before 'gemini' when unsure which conversation to reuse; then pass the chosen conversationId to 'gemini' or use 'gemini-reply'.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "query": [
+                        "type": "string",
+                        "description": "The task/prompt text or a few keywords describing the topic."
+                    ],
+                    "limit": [
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 20,
+                        "default": 5,
+                        "description": "Max recommendations to return (default 5)."
+                    ],
+                    "instance": instanceSchema,
+                    "pid": pidSchema
+                ],
+                "required": ["query"],
                 "additionalProperties": false
             ]
         ]
@@ -624,7 +656,7 @@ func toolDefinitions() -> [[String: Any]] {
         ],
         [
             "name": "gemini_send",
-            "description": "Send a prompt to Gemini.app WITHOUT waiting for the reply (fire-and-forget). Returns a 'cursor' you can later pass to gemini_read(since=cursor). Use gemini_ask if you need the reply synchronously. Supports @ConnectorName mentions as plain text. Do not pass both 'conv' and 'new_chat: true'.",
+            "description": "Send a prompt to Gemini.app WITHOUT waiting for the reply (fire-and-forget). Returns a 'cursor' you can later pass to gemini_read(since=cursor). Use gemini_ask if you need the reply synchronously. Supports @ConnectorName mentions as plain text. A conversation target is REQUIRED: 'conv' (existing id/exact title), 'new_chat: true', or 'current: true'. Do not pass both 'conv' and 'new_chat: true'.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -634,11 +666,15 @@ func toolDefinitions() -> [[String: Any]] {
                     ],
                     "conv": [
                         "type": "string",
-                        "description": "Optional existing conversation id or title to switch to before sending."
+                        "description": "Existing conversation id or exact title to switch to before sending. Required unless new_chat or current is true."
                     ],
                     "new_chat": [
                         "type": "boolean",
                         "description": "If true, open a new blank conversation before sending. Mutually exclusive with 'conv'."
+                    ],
+                    "current": [
+                        "type": "boolean",
+                        "description": "If true, explicitly send to the currently active conversation."
                     ],
                     "mode": modeSchema,
                     "model": modelSchema,
@@ -664,7 +700,7 @@ func toolDefinitions() -> [[String: Any]] {
         ],
         [
             "name": "gemini_ask",
-            "description": "Send a prompt to Gemini.app and WAIT until generation finishes or timeout_sec expires, then return the new assistant reply and a 'cursor'. Defaults to detail='minimal' and max_chars=8000 (no duplicate messages array). On timeout, returns isError: true with any partial text captured.",
+            "description": "Send a prompt to Gemini.app and WAIT until generation finishes or timeout_sec expires, then return the new assistant reply and a 'cursor'. Defaults to detail='minimal' and max_chars=8000 (no duplicate messages array). A conversation target is REQUIRED: 'conv' (existing id/exact title), 'new_chat: true', or 'current: true'. On timeout, returns isError: true with any partial text captured.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -674,11 +710,15 @@ func toolDefinitions() -> [[String: Any]] {
                     ],
                     "conv": [
                         "type": "string",
-                        "description": "Optional existing conversation id or title to reuse. Mutually exclusive with 'new_chat: true'."
+                        "description": "Existing conversation id or exact title to reuse. Required unless new_chat or current is true. Mutually exclusive with 'new_chat: true'."
                     ],
                     "new_chat": [
                         "type": "boolean",
                         "description": "If true, start a new blank conversation before asking. Mutually exclusive with 'conv'."
+                    ],
+                    "current": [
+                        "type": "boolean",
+                        "description": "If true, explicitly send to the currently active conversation."
                     ],
                     "mode": modeSchema,
                     "model": modelSchema,
@@ -1005,6 +1045,19 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
         if isReply && convID == nil {
             return makeToolResult(["ok": false, "error": "Missing required parameter 'threadId' (or 'conversationId')."], isError: true)
         }
+        let newChat = boolArg(arguments, "new_chat")
+        let useCurrent = boolArg(arguments, "current")
+        if newChat && convID != nil {
+            return makeToolResult(["ok": false, "error": "Parameters 'new_chat: true' and 'conversationId'/'threadId' are mutually exclusive."], isError: true)
+        }
+        if !isReply && convID == nil && !newChat && !useCurrent {
+            // 必须明确会话目标：防止 agent 反复新建或误发到用户当前会话
+            return makeToolResult([
+                "ok": false,
+                "code": "target_required",
+                "error": "Conversation target required: pass 'conversationId'/'threadId' to reuse an existing conversation, or 'new_chat: true' to start a new one (or 'current: true' to explicitly target the active conversation). Call gemini_recommend or gemini_list (GEMINI_AX_MCP_TOOLS=full) to find the right conversationId."
+            ], isError: true)
+        }
         let isAsync = boolArg(arguments, "async")
 
         do {
@@ -1017,8 +1070,10 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
 
         if let cid = convID {
             cliArgs += ["--conv", cid]
-        } else {
+        } else if newChat {
             cliArgs.append("--new")
+        } else if useCurrent {
+            cliArgs.append("--current")
         }
         if !isReply {
             if let mode = stringArg(arguments, "mode") {
@@ -1057,6 +1112,18 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
         if boolArg(arguments, "notify_mac") {
             cliArgs.append("--notify-mac")
         }
+        if let err = appendInstanceArgs(&cliArgs) { return err }
+
+    case "gemini-recommend":
+        guard let query = stringArg(arguments, "query") else {
+            return makeToolResult(["ok": false, "error": "Missing required parameter 'query'."], isError: true)
+        }
+        cliArgs = ["recommend", "--query", query]
+        let recLimit = intArg(arguments, "limit") ?? 5
+        if recLimit < 1 || recLimit > 20 {
+            return makeToolResult(["ok": false, "error": "Parameter 'limit' must be between 1 and 20."], isError: true)
+        }
+        cliArgs += ["--limit", String(recLimit)]
         if let err = appendInstanceArgs(&cliArgs) { return err }
 
     case "gemini_instances":
@@ -1129,8 +1196,16 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
         }
         let conv = stringArg(arguments, "conv")
         let newChat = boolArg(arguments, "new_chat")
+        let useCurrent = boolArg(arguments, "current")
         if conv != nil && newChat {
             return makeToolResult(["ok": false, "error": "Parameters 'conv' and 'new_chat: true' are mutually exclusive."], isError: true)
+        }
+        if conv == nil && !newChat && !useCurrent {
+            return makeToolResult([
+                "ok": false,
+                "code": "target_required",
+                "error": "Conversation target required: pass 'conv' (id or exact title) to reuse an existing conversation, or 'new_chat: true' to start a new one (or 'current: true' to explicitly target the active conversation)."
+            ], isError: true)
         }
 
         do {
@@ -1146,6 +1221,9 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
         }
         if newChat {
             cliArgs.append("--new")
+        }
+        if useCurrent {
+            cliArgs.append("--current")
         }
         if let mode = stringArg(arguments, "mode") {
             guard validModes.contains(mode) else {
@@ -1413,7 +1491,7 @@ func handleRequest(_ req: [String: Any], mode: FramingMode) {
                 "name": "gemini-ax-mcp",
                 "version": "0.3.0"
             ],
-            "instructions": "Controls native macOS Gemini.app in the background via gemini-ax without stealing focus. Default Codex-style 2-tool surface: call 'gemini' with {prompt} to start a conversation and receive {threadId, conversationId, content}, then call 'gemini-reply' with {prompt, threadId} to continue the thread. Pass async:true (optionally with notify:'<agent>') for fire-and-forget with automatic completion wake-up. Connects to the trusted background Unix socket server (~/.config/gemini-ax/server.sock) when running so untrusted MCP hosts work without TCC Accessibility permission; if you get server_not_running, run 'gemini-ax server start' in a trusted Terminal. Set GEMINI_AX_MCP_TOOLS=full (or pass --full-tools) to advertise all low-level gemini_* and optional bridge_* tools in tools/list (all remain callable directly for backward compatibility)."
+            "instructions": "Controls native macOS Gemini.app in the background via gemini-ax without stealing focus. Default Codex-style surface: gemini-recommend(query) finds the right existing conversation; gemini({prompt, conversationId}) or gemini-reply({prompt, threadId}) sends to it. A conversation target is REQUIRED on every send (conversationId/threadId, or new_chat:true, or current:true) so prompts never land in the wrong conversation by accident. Returns {threadId, conversationId, content}. Pass async:true (optionally with notify:'<agent>') for fire-and-forget with automatic completion wake-up. Connects to the trusted background Unix socket server (~/.config/gemini-ax/server.sock) when running so untrusted MCP hosts work without TCC Accessibility permission; if you get server_not_running, run 'gemini-ax server start' in a trusted Terminal. Set GEMINI_AX_MCP_TOOLS=full (or pass --full-tools) to advertise all low-level gemini_* and optional bridge_* tools in tools/list (all remain callable directly for backward compatibility)."
         ]
         writeFrame(makeResultResponse(id: id, result: result), mode: mode)
 

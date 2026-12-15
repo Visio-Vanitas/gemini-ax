@@ -48,12 +48,14 @@ gemini-ax state
 `gemini-ax-mcp` 是单文件 Swift 实现的标准 stdio MCP server（JSON-RPC 2.0，同时兼容换行分隔 JSON 与 `Content-Length` 帧格式，零第三方依赖），内部直接调用 `gemini-ax` CLI，不重复实现 AX 逻辑。
 
 - **CLI 查找顺序**：`GEMINI_AX_BIN` 环境变量 → 同目录 `gemini-ax` → `../cli/gemini-ax` → `~/.local/bin/gemini-ax` → `PATH`
-- **默认暴露的工具（Codex 风格双工具门面）**：
-  - `gemini`：`{ prompt, conversationId? | threadId?, model?, mode?, thinking?, timeout_sec?, async?, notify? }`
-    新建或续聊并等待回复，返回 `threadId` / `conversationId` / `content`（同时保留原有的 `ok` / `text` / `cursor` / `watch_id` 字段，并附带 `structuredContent`）
+- **默认暴露的工具（Codex 风格门面，3 个工具）**：
+  - `gemini`：`{ prompt, conversationId? | threadId?, new_chat?, current?, model?, mode?, thinking?, timeout_sec?, async?, notify? }`
+    发送并等待回复，返回 `threadId` / `conversationId` / `content`（同时保留原有的 `ok` / `text` / `cursor` / `watch_id` 字段，并附带 `structuredContent`）
   - `gemini-reply`：`{ prompt, threadId | conversationId }` 续聊同一会话，返回结构同上
+  - `gemini-recommend`：`{ query, limit? }` 按提示词与标题的 token 重合度 + 最近使用推荐候选会话（`id`/`title`/`score`/`matched`）
+  - **强制定位**：`gemini` 必须给出 `conversationId`/`threadId`、`new_chat: true` 或 `current: true` 之一，否则返回 `code: "target_required"` 与推荐；标题有歧义时返回 `code: "ambiguous_conversation"` 与 `candidates`
 - **完整工具视图**（用于调试或直接调用底层原语）：
-  - `GEMINI_AX_MCP_TOOLS=full`（或 `--full-tools`）：暴露 2 个门面工具 + 11 个 `gemini_*` 原语 + 4 个可选 `bridge_*` 工具
+  - `GEMINI_AX_MCP_TOOLS=full`（或 `--full-tools`）：暴露 3 个门面工具 + 11 个 `gemini_*` 原语 + 4 个可选 `bridge_*` 工具
   - `GEMINI_AX_MCP_TOOLS=legacy`：暴露 v0.2.x 的 15 个工具（11 个 `gemini_*` + 4 个 `bridge_*`）
   - 无论 `tools/list` 展示哪种视图，`tools/call` 始终接受全部工具名（向后兼容）
   - 底层原语包括：`gemini_state` / `gemini_list`（默认 `limit=20`，支持 `query`）/ `gemini_switch` / `gemini_read`（默认 `detail=minimal`，支持 `since` 游标）/ `gemini_send` / `gemini_ask` / `gemini_new_chat` / `gemini_set_mode` / `gemini_set_model` / `gemini_set_thinking` / `gemini_instances`，以及可选网桥 `bridge_status` / `bridge_exec` / `bridge_bus` / `bridge_raw`

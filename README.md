@@ -9,7 +9,7 @@ Zero-dependency macOS CLI & MCP server for driving the native **Google Gemini** 
 The native macOS Gemini app exposes no AppleScript dictionary, no local HTTP API, and no deep-link text injection. `gemini-ax` wraps macOS Accessibility into:
 
 1. **A single-file Swift CLI (`gemini-ax`)** with structured JSON output, cursor-based incremental reads, multi-instance isolation, scheduling, async completion watches, and an optional file-queue bridge.
-2. **A Codex-style MCP server (`gemini-ax-mcp`)** that exposes a clean 2-tool surface (`gemini` and `gemini-reply`) by default so coding agents can delegate to Gemini with minimal tool-schema token overhead.
+2. **A Codex-style MCP server (`gemini-ax-mcp`)** that exposes a clean tool surface (`gemini`, `gemini-reply`, `gemini-recommend`) by default so coding agents can delegate to Gemini with minimal tool-schema token overhead. A conversation target is **required** on every send (existing `conversationId`/`threadId`, `new_chat: true`, or `current: true`) so prompts never land in the wrong conversation by accident.
 3. **A trusted background Unix socket proxy (`gemini-ax server`)** so sandboxed or Electron-based MCP hosts without macOS Accessibility (TCC) permission can drive Gemini safely.
 
 ## Installation
@@ -26,12 +26,15 @@ Grant Accessibility permission in **System Settings → Privacy & Security → A
 
 Register `~/.local/bin/gemini-ax-mcp` as a stdio MCP server in Claude Code, Codex, or any MCP client.
 
-By default (`GEMINI_AX_MCP_TOOLS=simple`), `tools/list` advertises only **2 tools**:
+By default (`GEMINI_AX_MCP_TOOLS=simple`), `tools/list` advertises only **3 tools**:
 
 | Tool | Parameters | Returns |
 |---|---|---|
-| `gemini` | `prompt` (required), `conversationId?` / `threadId?`, `model?`, `mode?`, `thinking?`, `timeout_sec?`, `async?`, `notify?`, `instance?`, `pid?` | `threadId`, `conversationId`, `content` (plus `ok`, `text`, `cursor`, `partial`, `watch_id`) in both `content` and `structuredContent` |
+| `gemini` | `prompt` (required), `conversationId?` / `threadId?`, `new_chat?`, `current?`, `model?`, `mode?`, `thinking?`, `timeout_sec?`, `async?`, `notify?`, `instance?`, `pid?` | `threadId`, `conversationId`, `content` (plus `ok`, `text`, `cursor`, `partial`, `watch_id`) in both `content` and `structuredContent` |
 | `gemini-reply` | `prompt` (required), `threadId` or `conversationId`, `timeout_sec?`, `async?`, `notify?`, `instance?`, `pid?` | Same structure, continuing the specified conversation |
+| `gemini-recommend` | `query` (required), `limit?` | Ranked conversation candidates (`id`, `title`, `score`, `matched` tokens) by title token overlap + recency; call it first when unsure which conversation to reuse |
+
+**Conversation targeting is enforced**: `gemini` requires one of `conversationId`/`threadId`, `new_chat: true`, or `current: true` — otherwise it returns `code: "target_required"` with recommendations instead of guessing. Ambiguous title fragments return `code: "ambiguous_conversation"` with `candidates` rather than picking one arbitrarily.
 
 - **Power-user / legacy modes**: Set `GEMINI_AX_MCP_TOOLS=full` (or pass `--full-tools`) to also list the 11 low-level `gemini_*` AX primitives and 4 optional `bridge_*` tools, or `GEMINI_AX_MCP_TOOLS=legacy` for the v0.2.x list. All tools remain callable via `tools/call` in every mode for backward compatibility.
 
@@ -54,13 +57,15 @@ gemini-ax server restart
 # Inspect & navigate
 gemini-ax state
 gemini-ax list [--query Q] [--limit 20]
+gemini-ax recommend --query "<prompt or keywords>" [--limit 5]
 gemini-ax switch --conv "<title or conv_id>"
 gemini-ax read [--detail minimal|normal|full] [--since CURSOR] [--expand-thinking] [--md]
 gemini-ax instances [--spawn]
 
-# Prompting (sync & async)
-gemini-ax ask  --text "Summarize this repo" [--new] [--mode task|chat] [--model auto|hydrogen|neon|carbon]
-gemini-ax send --text "Run deep analysis" --notify claude   # fire-and-forget + async wake-up
+# Prompting (sync & async) — a target is required: --conv <id|exact title>, --new, or --current
+gemini-ax ask  --conv "<conv_id or title>" --text "Summarize this repo"
+gemini-ax ask  --new --text "..." --mode task --model auto|hydrogen|neon|carbon
+gemini-ax send --conv "<conv_id>" --text "Run deep analysis" --notify claude   # fire-and-forget + async wake-up
 
 # Async completion watch & local inbox
 gemini-ax watch list|add|cancel|tick

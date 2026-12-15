@@ -146,6 +146,8 @@ struct Out {
     var returned: Int?
     var pid: Int32?
     var instances: [[String: Any]]?
+    var candidates: [[String: Any]]?
+    var recommendations: [[String: Any]]?
     var watchID: String?
     var notificationPath: String?
 
@@ -158,6 +160,7 @@ struct Out {
                 else if let b = v as? Bool { kv.append("\"\(jsonEscape(k))\":\(b)") }
                 else if let n = v as? Int { kv.append("\"\(jsonEscape(k))\":\(n)") }
                 else if let n = v as? Int32 { kv.append("\"\(jsonEscape(k))\":\(n)") }
+                else if let n = v as? Double { kv.append("\"\(jsonEscape(k))\":\(n)") }
                 else if let arr = v as? [String] {
                     kv.append("\"\(jsonEscape(k))\":[\(arr.map { "\"\(jsonEscape($0))\"" }.joined(separator: ","))]")
                 }
@@ -202,6 +205,8 @@ struct Out {
         if let t = markdown { parts.append("\"markdown\":\"\(jsonEscape(t))\"") }
         if let ts = turns { parts.append("\"turns\":\(encodeDictArray(ts))") }
         if let ins = instances { parts.append("\"instances\":\(encodeDictArray(ins))") }
+        if let cs = candidates { parts.append("\"candidates\":\(encodeDictArray(cs))") }
+        if let rs = recommendations { parts.append("\"recommendations\":\(encodeDictArray(rs))") }
         if let wid = watchID { parts.append("\"watch_id\":\"\(jsonEscape(wid))\"") }
         if let np = notificationPath { parts.append("\"notification_path\":\"\(jsonEscape(np))\"") }
         print("{" + parts.joined(separator: ",") + "}")
@@ -452,14 +457,145 @@ func listConversations() -> [(id: String, title: String)] {
     return out
 }
 
-func matchConversation(_ query: String) -> (id: String, title: String)? {
-    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !q.isEmpty else { return nil }
+// MARK: - 会话推荐与目标解析
+//
+// 目的：防止 agent 忘记复用会话（反复新建）或把提示词发到错误的会话里。
+// - 推荐：用提示词与标题的轻量 token 重合度 + 侧栏最近使用偏好给候选会话打分
+// - 解析：id / 精确标题 / 唯一子串；出现歧义时直接报错并列出候选，绝不抢先猜一个
+
+/// 提取用于匹配的 token：英文/数字小写词（长度>=2）+ CJK 单字与二元组。
+func recommendTokens(_ s: String) -> Set<String> {
+    let stop: Set<String> = [
+        "the", "and", "for", "with", "that", "this", "from", "have", "will", "please",
+        "you", "are", "can", "into", "about", "what", "how", "why", "use", "using",
+        "请", "帮我", "一下", "这个", "那个", "我们", "你们", "然后", "以及", "帮我看看", "可以"
+    ]
+    func isCJK(_ ch: Character) -> Bool {
+        guard let v = ch.unicodeScalars.first?.value else { return false }
+        return (v >= 0x4E00 && v <= 0x9FFF) || (v >= 0x3400 && v <= 0x4DBF) ||
+               (v >= 0x3040 && v <= 0x30FF) || (v >= 0xAC00 && v <= 0xD7AF)
+    }
+    var toks = Set<String>()
+    var word = ""
+    var cjk: [Character] = []
+    func flushWord() {
+        if word.count >= 2 { toks.insert(word) }
+        word = ""
+    }
+    func flushCJK() {
+        if cjk.count >= 2 {
+            for i in 0..<(cjk.count - 1) { toks.insert(String(cjk[i...i + 1])) }
+        } else if cjk.count == 1 {
+            toks.insert(String(cjk[0]))
+        }
+        cjk.removeAll()
+    }
+    for ch in s.lowercased() {
+        if ch.isASCII && (ch.isLetter || ch.isNumber) {
+            flushCJK(); word.append(ch)
+        } else if isCJK(ch) {
+            flushWord(); cjk.append(ch)
+        } else {
+            flushWord(); flushCJK()
+        }
+    }
+    flushWord(); flushCJK()
+    return toks.subtracting(stop)
+}
+
+/// 简单推荐：标题 token 命中（命中查询比例 0.6 + 标题覆盖 0.4）+ 最近使用微弱加权。
+/// 侧栏列表本身按最近使用排序，所以下标越小越新。
+func recommendConversations(_ query: String, limit: Int = 5) -> [[String: Any]] {
     let all = listConversations()
-    if let exact = all.first(where: { $0.id == q || $0.id == C.convPrefix + q }) { return exact }
+    let qToks = recommendTokens(query)
+    let known = loadConvModels()
+    let n = max(all.count, 1)
+    var scored: [(idx: Int, id: String, title: String, score: Double, matched: [String])] = []
+    for (idx, c) in all.enumerated() {
+        let tToks = recommendTokens(c.title)
+        let matched = Array(qToks.intersection(tToks)).sorted()
+        let qCover = qToks.isEmpty ? 0.0 : Double(matched.count) / Double(qToks.count)
+        let tCover = tToks.isEmpty ? 0.0 : Double(matched.count) / Double(tToks.count)
+        let recency = 0.15 * (1.0 - Double(idx) / Double(n))
+        let score = matched.isEmpty ? recency * 0.5 : (qCover * 0.6 + tCover * 0.4) + recency
+        scored.append((idx, c.id, c.title, score, matched))
+    }
+    scored.sort { $0.score != $1.score ? $0.score > $1.score : $0.idx < $1.idx }
+    return scored.prefix(max(1, limit)).map { r in
+        var d: [String: Any] = [
+            "id": r.id,
+            "title": r.title,
+            "score": (r.score * 1000).rounded() / 1000,
+            "matched": r.matched
+        ]
+        if let m = known[r.id] { d["model"] = m }
+        if r.idx == 0 { d["most_recent"] = true }
+        return d
+    }
+}
+
+/// 目标解析结果：解析失败时给出明确 code 与候选，绝不靠子串猜测发送目标。
+struct ConvTargetResolution {
+    var id: String?
+    var title: String?
+    var error: String?
+    var code: String?
+    var candidates: [[String: Any]] = []
+}
+
+func resolveConversationTarget(_ query: String) -> ConvTargetResolution {
+    let q = query.trimmingCharacters(in: .whitespacesAndNewlines)
+    if q.isEmpty {
+        return ConvTargetResolution(error: "empty conversation query (pass an id or exact title)", code: "target_required")
+    }
+    let all = listConversations()
+    if let exact = all.first(where: { $0.id == q || $0.id == C.convPrefix + q }) {
+        return ConvTargetResolution(id: exact.id, title: exact.title)
+    }
     let low = q.lowercased()
-    if let t = all.first(where: { $0.title.lowercased() == low }) { return t }
-    return all.first { $0.title.lowercased().contains(low) }
+    if let t = all.first(where: { $0.title.lowercased() == low }) {
+        return ConvTargetResolution(id: t.id, title: t.title)
+    }
+    let contained = all.filter { $0.title.lowercased().contains(low) }
+    if contained.count == 1 {
+        return ConvTargetResolution(id: contained[0].id, title: contained[0].title)
+    }
+    if contained.count > 1 {
+        let prefix = contained.filter { $0.title.lowercased().hasPrefix(low) }
+        if prefix.count == 1 {
+            return ConvTargetResolution(id: prefix[0].id, title: prefix[0].title)
+        }
+        let cands = contained.prefix(8).map { ["id": $0.id, "title": $0.title] }
+        return ConvTargetResolution(
+            error: "ambiguous conversation query '\(query)': \(contained.count) conversations match; pass a full conversation id or exact title",
+            code: "ambiguous_conversation",
+            candidates: Array(cands)
+        )
+    }
+    // 没命中时把最相近的推荐带回去，方便 agent 自行改选或显式 --new
+    let recs = recommendConversations(query, limit: 5)
+    return ConvTargetResolution(
+        error: "conversation not found: \(query) (use --conv <id|title> from recommendations, or --new)",
+        code: "conversation_not_found",
+        candidates: recs
+    )
+}
+
+func matchConversation(_ query: String) -> (id: String, title: String)? {
+    let r = resolveConversationTarget(query)
+    guard let id = r.id, let title = r.title else { return nil }
+    return (id, title)
+}
+
+/// 解析失败时输出结构化错误（含 code 与 candidates），供 agent 自行改选。
+func failTargetResolution(action: String, query: String, _ r: ConvTargetResolution) -> Never {
+    var o = Out()
+    o.action = action
+    o.ok = false
+    o.code = r.code
+    o.error = r.error
+    o.candidates = r.candidates
+    o.emit()
 }
 
 @discardableResult
@@ -1997,7 +2133,7 @@ func executeDueTasksByFork() -> Int {
         guard t.enabled, now >= t.nextRun else { continue }
         ran += 1
         var a: [String] = ["ask", "--text", t.text, "--timeout", String(Int(t.timeout)), "--detail", "minimal"]
-        if let c = t.conv { a += ["--conv", c] }
+        if let c = t.conv { a += ["--conv", c] } else { a.append("--current") }
         if let m = t.mode { a += ["--mode", m] }
         if let inst = t.instance { a += ["--instance", String(inst)] }
 
@@ -2580,6 +2716,7 @@ struct Args {
     var mode: String?
     var limit: Int = 0
     var newChat = false
+    var currentConv = false   // 显式允许发送到当前会话（避免误发到用户正在用的会话）
     var wait = false
     var timeout: Double = 300
     var submitFlag = true
@@ -2658,6 +2795,7 @@ func parseArgs() -> Args {
         case "--limit": a.limit = Int(val()) ?? 0
         case "--timeout": a.timeout = Double(val()) ?? 300
         case "--new": a.newChat = true
+        case "--current": a.currentConv = true
         case "--wait": a.wait = true
         case "--no-submit": a.submitFlag = false
         case "-y", "--yes": a.yes = true
@@ -2734,6 +2872,7 @@ func usage() -> Never {
       gemini-ax server start|stop|status|restart    管理后台可信 Unix socket 服务器
       gemini-ax instances [--spawn]                 列出所有 Gemini 实例（或启动新实例）
       gemini-ax list [--query Q] [--limit N]        列出/过滤侧栏会话
+      gemini-ax recommend --query <提示词|关键词> [--limit N]  推荐相关会话
       gemini-ax state                               当前状态（模式/模型/思考强度/是否生成中）
       gemini-ax switch --conv <标题|id>             切换会话
       gemini-ax read [--conv X] [--limit N] [--since C] [--detail minimal|normal|full] [--max-chars N]
@@ -2771,7 +2910,8 @@ func usage() -> Never {
       --query <关键词>     list 按标题或 id 子串过滤
 
     SEND/ASK 选项
-      --conv <标题|id>     目标会话（省略则用当前会话）
+      --conv <标题|id>     目标会话（与 --new / --current 三选一，必须显式指定）
+      --current            显式发送到当前活跃会话
       --text <内容>        要发送的文本
       --file <路径>        从文件读取内容（与 --text 二选一）
       --mode task|chat     先切到指定模式
@@ -3362,8 +3502,18 @@ case "state":
 case "switch":
     guard let q = args.conv else { fail(action: "switch", error: "missing --conv") }
     acquireSessionLock(action: "switch")
+    let swRes = withAXLock(action: "switch") { resolveConversationTarget(q) }
+    if swRes.id == nil { failTargetResolution(action: "switch", query: q, swRes) }
     guard switchConversation(q) else { fail(action: "switch", error: "conversation not found: \(q)") }
     out.conversation = withAXLock(action: "switch") { axWindow().map { axStr($0, kAXTitleAttribute) } ?? "" }
+    out.ok = true
+
+case "recommend":
+    // 推荐相关会话：按查询词与标题的轻量重合度 + 最近使用排序
+    let q = args.query ?? args.conv ?? args.text ?? ""
+    let recs = withAXLock(action: "recommend") { recommendConversations(q, limit: args.limit > 0 ? args.limit : 5) }
+    out.recommendations = recs
+    out.total = recs.count
     out.ok = true
 
 case "delete":
@@ -3371,6 +3521,8 @@ case "delete":
         fail(action: "delete", error: "missing --conv <标题|id>")
     }
     acquireSessionLock(action: "delete")
+    let delRes = withAXLock(action: "delete") { resolveConversationTarget(q) }
+    if delRes.id == nil { failTargetResolution(action: "delete", query: q, delRes) }
     let r = withAXLock(action: "delete") { deleteConversation(q, skipConfirm: args.yes) }
     if !r.ok { fail(action: "delete", error: r.error ?? "delete failed") }
     out.conversation = q
@@ -3384,6 +3536,8 @@ case "read":
         acquireSessionLock(action: "read")
     }
     if let q = args.conv {
+        let rdRes = withAXLock(action: "read") { resolveConversationTarget(q) }
+        if rdRes.id == nil { failTargetResolution(action: "read", query: q, rdRes) }
         guard switchConversation(q) else { fail(action: "read", error: "conversation not found: \(q)") }
     }
     let allTurns = args.expandThinking ? readTurnsWithExpand(limit: args.limit) : readTurns()
@@ -3514,6 +3668,33 @@ case "send", "ask":
         fail(action: args.sub, error: "missing --text or --file")
     }
 
+    // 目标会话必须显式指定且唯一：--conv <id|标题> / --new / --current
+    // 防止 agent 忘记复用（反复新建）或把提示词发到错误的会话（误发到用户当前会话）。
+    let targetFlags = [args.conv != nil, args.newChat, args.currentConv].filter { $0 }.count
+    if targetFlags == 0 {
+        // 无参数调用：返回推荐会话（按提示词与标题的轻量重合度打分），不自动发送
+        let recs = withAXLock(action: args.sub) { recommendConversations(text, limit: 5) }
+        var o = Out()
+        o.action = args.sub
+        o.ok = false
+        o.code = "target_required"
+        o.error = "conversation target required: pass --conv <id|title> to reuse an existing conversation, --new to start a new one, or --current to explicitly send to the active conversation"
+        o.recommendations = recs
+        o.emit()
+    }
+    if targetFlags > 1 {
+        var o = Out()
+        o.action = args.sub
+        o.ok = false
+        o.code = "conflicting_target"
+        o.error = "conflicting conversation targets: --conv, --new and --current are mutually exclusive"
+        o.emit()
+    }
+    if let q = args.conv {
+        let r = withAXLock(action: args.sub) { resolveConversationTarget(q) }
+        if r.id == nil { failTargetResolution(action: args.sub, query: q, r) }
+    }
+
     // 写/切会话全程持有 session.lock；内部各 AX 步骤短持 ax.lock，waitIdle sleep 期间释放 ax.lock
     acquireSessionLock(action: args.sub)
 
@@ -3528,6 +3709,8 @@ case "send", "ask":
         usleep(2_500_000)
     }
     if let q = args.conv {
+        let r = withAXLock(action: args.sub) { resolveConversationTarget(q) }
+        if r.id == nil { failTargetResolution(action: args.sub, query: q, r) }
         guard switchConversation(q) else { fail(action: args.sub, error: "conversation not found: \(q)") }
     }
     if isAsk && !args.wait { /* ask 默认等待 */ }

@@ -11,7 +11,7 @@
 Gemini 桌面端没有 AppleScript 字典、没有本地 HTTP 端口、deep link 不支持注入文本。`gemini-ax` 把 macOS Accessibility 封装为：
 
 1. **单文件 Swift CLI（`gemini-ax`）**：统一单行 JSON 输出、游标增量读取、多开实例隔离、定时任务、异步完成监听与可选文件队列网桥。
-2. **贴近 Codex 风格的 MCP server（`gemini-ax-mcp`）**：默认仅暴露 `gemini` / `gemini-reply` 两个核心工具，大幅降低工具 schema token 开销并减少模型选错工具的概率。
+2. **贴近 Codex 风格的 MCP server（`gemini-ax-mcp`）**：默认仅暴露 `gemini` / `gemini-reply` / `gemini-recommend` 三个核心工具，大幅降低工具 schema token 开销并减少模型选错工具的概率；每次发送**强制要求指定会话目标**（既有 `conversationId`/`threadId`、`new_chat: true` 或 `current: true`），防止提示词误发到别的会话。
 3. **后台受信任 Unix socket 代理（`gemini-ax server`）**：让无 macOS 辅助功能（TCC）权限的 Electron MCP 宿主或沙箱进程安全调用 Gemini。
 
 ## 安装
@@ -28,12 +28,15 @@ make build              # 编译 cli/gemini-ax、mcp/gemini-ax-mcp 与 probe/axp
 
 将 `~/.local/bin/gemini-ax-mcp` 注册为 stdio MCP server 即可接入 Claude Code、Codex 或其他 MCP 客户端。
 
-默认（`GEMINI_AX_MCP_TOOLS=simple`）下，`tools/list` 仅暴露 **2 个工具**：
+默认（`GEMINI_AX_MCP_TOOLS=simple`）下，`tools/list` 仅暴露 **3 个工具**：
 
 | 工具 | 参数 | 返回 |
 |---|---|---|
-| `gemini` | `prompt`（必填）、`conversationId?`/`threadId?`、`model?`、`mode?`、`thinking?`、`timeout_sec?`、`async?`、`notify?`、`instance?`、`pid?` | 同时在 `content` 与 `structuredContent` 返回 `threadId`、`conversationId`、`content`（及兼容字段 `ok`、`text`、`cursor`、`partial`、`watch_id`） |
+| `gemini` | `prompt`（必填）、`conversationId?`/`threadId?`、`new_chat?`、`current?`、`model?`、`mode?`、`thinking?`、`timeout_sec?`、`async?`、`notify?`、`instance?`、`pid?` | 同时在 `content` 与 `structuredContent` 返回 `threadId`、`conversationId`、`content`（及兼容字段 `ok`、`text`、`cursor`、`partial`、`watch_id`） |
 | `gemini-reply` | `prompt`（必填）、`threadId` 或 `conversationId`、`timeout_sec?`、`async?`、`notify?`、`instance?`、`pid?` | 续聊指定会话，返回同结构字段 |
+| `gemini-recommend` | `query`（必填）、`limit?` | 按提示词与标题的 token 重合度 + 最近使用给候选会话排序（`id`/`title`/`score`/`matched`），不确定该用哪个会话时先调它 |
+
+**强制定位会话目标**：`gemini` 必须提供 `conversationId`/`threadId`、`new_chat: true` 或 `current: true` 之一，否则返回 `code: "target_required"` 并附带推荐，而不是自行猜测；标题片段有歧义时返回 `code: "ambiguous_conversation"` 与 `candidates`，而不是随便挑一个。
 
 - **完整/旧版工具列表**：设置 `GEMINI_AX_MCP_TOOLS=full`（或传 `--full-tools`）可在 `tools/list` 展开全部 11 个底层 `gemini_*` 原语 + 4 个可选 `bridge_*` 工具；设为 `legacy` 返回 v0.2.x 列表。无论哪种模式，所有工具在 `tools/call` 中始终向后兼容可调用。
 
@@ -55,12 +58,15 @@ gemini-ax server restart    # 升级二进制后重启
 ```bash
 gemini-ax state                                # 当前模式/模型/思考强度/是否生成中
 gemini-ax list [--query Q] [--limit 20]        # 列出/过滤侧栏会话
+gemini-ax recommend --query "提示词或关键词"    # 推荐相关会话（token 重合度 + 最近使用）
 gemini-ax switch --conv "标题或id"              # 切换会话
 gemini-ax read [--detail minimal|normal|full] [--since CURSOR] [--expand-thinking] [--md]
 gemini-ax instances [--spawn]                  # 列出实例 / 后台新开独立实例
 
-gemini-ax ask  --text "..." [--new] [--mode task|chat] [--model auto|hydrogen|neon|carbon]
-gemini-ax send --text "..." --notify claude    # 异步发送，完成后自动唤醒目标 agent
+# 发送必须指定目标：--conv <id|精确标题> / --new / --current 三选一
+gemini-ax ask  --conv "c_xxx 或标题" --text "..."
+gemini-ax ask  --new --text "..." --mode task --model auto|hydrogen|neon|carbon
+gemini-ax send --conv "..." --text "..." --notify claude    # 异步发送，完成后自动唤醒目标 agent
 
 gemini-ax watch list|add|cancel|tick           # 管理异步完成监听
 gemini-ax inbox [--agent claude] [--unacked] [--ack <watch_id>]
