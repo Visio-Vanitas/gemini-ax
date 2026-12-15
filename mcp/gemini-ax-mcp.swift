@@ -246,14 +246,11 @@ func writeTempPromptFile(_ text: String) throws -> URL {
 
 // MARK: - Tool Definitions
 
-let kViewportCaveat = "Transcript is virtualized; only AXStaticText nodes currently rendered in the visible viewport are returned, not the full conversation history."
-let kSidebarCaveat = "Lists conversations currently exposed in the Gemini.app sidebar AX tree."
-
 func toolDefinitions() -> [[String: Any]] {
     let modeSchema: [String: Any] = [
         "type": "string",
         "enum": ["task", "chat"],
-        "description": "Session mode: 'task' (agentic workspace mode) or 'chat' (standard conversation). Only switchable on a new/empty chat while not generating."
+        "description": "Session mode: 'task' (agentic workspace) or 'chat'. Only switchable on a new/empty chat while not generating."
     ]
     let modelSchema: [String: Any] = [
         "type": "string",
@@ -263,38 +260,92 @@ func toolDefinitions() -> [[String: Any]] {
     let thinkingSchema: [String: Any] = [
         "type": "string",
         "enum": ["low", "medium", "high"],
-        "description": "Thinking/reasoning effort level. Only available when the active model exposes the Thinking control."
+        "description": "Thinking effort level. Only available when the active model exposes the Thinking control."
+    ]
+    let detailSchema: [String: Any] = [
+        "type": "string",
+        "enum": ["minimal", "normal", "full"],
+        "default": "minimal",
+        "description": "Output verbosity: 'minimal' (default, last/new assistant text only — lowest tokens), 'normal' (visible turns without thinking), 'full' (turns + thinking steps)."
+    ]
+    let maxCharsSchema: [String: Any] = [
+        "type": "integer",
+        "minimum": 0,
+        "default": 8000,
+        "description": "Max character budget (keeps newest tail; 0 = unlimited, default 8000). Sets truncated:true when exceeded."
+    ]
+    let instanceSchema: [String: Any] = [
+        "type": "integer",
+        "minimum": 0,
+        "description": "Optional 0-based Gemini.app instance index (sorted by PID; see gemini_instances)."
+    ]
+    let pidSchema: [String: Any] = [
+        "type": "integer",
+        "minimum": 1,
+        "description": "Optional target Gemini.app process PID."
     ]
 
     return [
         [
-            "name": "gemini_state",
-            "description": "Query the current Gemini.app UI state (active conversation, mode, model, thinking level, and whether a response is currently generating). Runs in the background without stealing window focus.",
+            "name": "gemini_instances",
+            "description": "List all running Gemini.app instances (index, pid, active, title), or spawn a new isolated instance (spawn: true) without stealing focus. Each instance has independent active conversation and per-PID locks.",
             "inputSchema": [
                 "type": "object",
-                "properties": [:] as [String: Any],
+                "properties": [
+                    "spawn": [
+                        "type": "boolean",
+                        "description": "If true, launch a new independent Gemini.app instance in the background."
+                    ]
+                ],
+                "additionalProperties": false
+            ]
+        ],
+        [
+            "name": "gemini_state",
+            "description": "Query the current Gemini.app UI state (pid, active conversation, mode, model, thinking level, generating). Runs in the background without stealing focus.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "instance": instanceSchema,
+                    "pid": pidSchema
+                ],
                 "additionalProperties": false
             ]
         ],
         [
             "name": "gemini_list",
-            "description": "List conversations currently exposed in the Gemini.app sidebar, returning each item's id (c_...) and title.",
+            "description": "List or search conversations in the Gemini.app sidebar. Defaults to limit=20 to save tokens; pass query to filter by title/id or limit=0 for all.",
             "inputSchema": [
                 "type": "object",
-                "properties": [:] as [String: Any],
+                "properties": [
+                    "query": [
+                        "type": "string",
+                        "description": "Optional case-insensitive substring filter on conversation title or id."
+                    ],
+                    "limit": [
+                        "type": "integer",
+                        "minimum": 0,
+                        "default": 20,
+                        "description": "Max conversations to return (default 20; 0 = all)."
+                    ],
+                    "instance": instanceSchema,
+                    "pid": pidSchema
+                ],
                 "additionalProperties": false
             ]
         ],
         [
             "name": "gemini_switch",
-            "description": "Switch the active conversation in Gemini.app by sidebar conversation id (e.g. 'c_...') or title. Runs in the background without stealing focus.",
+            "description": "Switch the active conversation in Gemini.app by sidebar conversation id or title. Runs in the background without stealing focus.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
                     "conv": [
                         "type": "string",
                         "description": "Target conversation id (c_...) or title match."
-                    ]
+                    ],
+                    "instance": instanceSchema,
+                    "pid": pidSchema
                 ],
                 "required": ["conv"],
                 "additionalProperties": false
@@ -302,7 +353,7 @@ func toolDefinitions() -> [[String: Any]] {
         ],
         [
             "name": "gemini_read",
-            "description": "Read visible text nodes from the current (or specified) conversation. IMPORTANT: The transcript view is virtualized, so this returns only text nodes currently rendered in the viewport (partial: true), not necessarily the full conversation history.",
+            "description": "Read visible transcript from the current (or specified) conversation. Defaults to detail='minimal' (last assistant reply only) and max_chars=8000 for token efficiency. Pass 'since' (cursor from prior read/ask/send) to fetch only new turns. Transcript is virtualized (partial: true).",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -310,18 +361,26 @@ func toolDefinitions() -> [[String: Any]] {
                         "type": "string",
                         "description": "Optional conversation id or title to switch to before reading."
                     ],
+                    "detail": detailSchema,
+                    "since": [
+                        "type": "string",
+                        "description": "Optional cursor from a prior read/ask/send to return only newer turns."
+                    ],
                     "limit": [
                         "type": "integer",
                         "minimum": 1,
-                        "description": "Optional maximum number of trailing visible text nodes to return."
-                    ]
+                        "description": "Optional maximum number of trailing turns to return."
+                    ],
+                    "max_chars": maxCharsSchema,
+                    "instance": instanceSchema,
+                    "pid": pidSchema
                 ],
                 "additionalProperties": false
             ]
         ],
         [
             "name": "gemini_send",
-            "description": "Send a prompt to Gemini.app WITHOUT waiting for the reply (fire-and-forget). Use gemini_ask instead if you need the model's response. Supports @ConnectorName mentions as plain text inside 'text'. Do not pass both 'conv' and 'new_chat: true'.",
+            "description": "Send a prompt to Gemini.app WITHOUT waiting for the reply (fire-and-forget). Returns a 'cursor' you can later pass to gemini_read(since=cursor). Use gemini_ask if you need the reply synchronously. Supports @ConnectorName mentions as plain text. Do not pass both 'conv' and 'new_chat: true'.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -342,8 +401,10 @@ func toolDefinitions() -> [[String: Any]] {
                     "thinking": thinkingSchema,
                     "no_submit": [
                         "type": "boolean",
-                        "description": "If true, populate the composer input without clicking Send (dry-run / draft check)."
-                    ]
+                        "description": "If true, populate the composer input without clicking Send."
+                    ],
+                    "instance": instanceSchema,
+                    "pid": pidSchema
                 ],
                 "required": ["text"],
                 "additionalProperties": false
@@ -351,7 +412,7 @@ func toolDefinitions() -> [[String: Any]] {
         ],
         [
             "name": "gemini_ask",
-            "description": "Send a prompt to Gemini.app and WAIT until generation finishes (stop_button disappears) or timeout_sec expires, then return visible viewport text nodes. Use this for synchronous request/reply; use gemini_send for fire-and-forget. Note: returned messages reflect the visible viewport (partial: true). On timeout, returns isError: true along with any partial text captured so far.",
+            "description": "Send a prompt to Gemini.app and WAIT until generation finishes or timeout_sec expires, then return the new assistant reply and a 'cursor'. Defaults to detail='minimal' and max_chars=8000 (no duplicate messages array). On timeout, returns isError: true with any partial text captured.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -370,13 +431,17 @@ func toolDefinitions() -> [[String: Any]] {
                     "mode": modeSchema,
                     "model": modelSchema,
                     "thinking": thinkingSchema,
+                    "detail": detailSchema,
+                    "max_chars": maxCharsSchema,
                     "timeout_sec": [
                         "type": "integer",
                         "minimum": 5,
                         "maximum": 1800,
                         "default": 300,
-                        "description": "Maximum seconds to wait for Gemini to finish generating (default 300). If exceeded, returns an error containing any partial visible output."
-                    ]
+                        "description": "Max seconds to wait for completion (default 300)."
+                    ],
+                    "instance": instanceSchema,
+                    "pid": pidSchema
                 ],
                 "required": ["text"],
                 "additionalProperties": false
@@ -388,18 +453,22 @@ func toolDefinitions() -> [[String: Any]] {
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "mode": modeSchema
+                    "mode": modeSchema,
+                    "instance": instanceSchema,
+                    "pid": pidSchema
                 ],
                 "additionalProperties": false
             ]
         ],
         [
             "name": "gemini_set_mode",
-            "description": "Switch the current blank conversation between 'task' and 'chat' mode. Fails if Gemini is currently generating or if the active conversation is not a new/empty chat.",
+            "description": "Switch the current blank conversation between 'task' and 'chat' mode. Fails if generating or not on a blank chat.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "mode": modeSchema
+                    "mode": modeSchema,
+                    "instance": instanceSchema,
+                    "pid": pidSchema
                 ],
                 "required": ["mode"],
                 "additionalProperties": false
@@ -407,11 +476,13 @@ func toolDefinitions() -> [[String: Any]] {
         ],
         [
             "name": "gemini_set_model",
-            "description": "Select the active model in Gemini.app ('auto', 'hydrogen', 'neon', or 'carbon'). On failure, returns the list of models currently exposed by the UI.",
+            "description": "Select the active model in Gemini.app ('auto', 'hydrogen', 'neon', or 'carbon'). On failure, returns available models.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "model": modelSchema
+                    "model": modelSchema,
+                    "instance": instanceSchema,
+                    "pid": pidSchema
                 ],
                 "required": ["model"],
                 "additionalProperties": false
@@ -419,11 +490,13 @@ func toolDefinitions() -> [[String: Any]] {
         ],
         [
             "name": "gemini_set_thinking",
-            "description": "Set the thinking/reasoning effort level ('low', 'medium', or 'high'). Fails explicitly if the current model does not expose a Thinking selector.",
+            "description": "Set the thinking effort level ('low', 'medium', or 'high'). Fails explicitly if the current model has no Thinking selector.",
             "inputSchema": [
                 "type": "object",
                 "properties": [
-                    "level": thinkingSchema
+                    "level": thinkingSchema,
+                    "instance": instanceSchema,
+                    "pid": pidSchema
                 ],
                 "required": ["level"],
                 "additionalProperties": false
@@ -511,24 +584,67 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
     let validModes = Set(["task", "chat"])
     let validModels = Set(["auto", "hydrogen", "neon", "carbon"])
     let validThinking = Set(["low", "medium", "high"])
+    let validDetails = Set(["minimal", "normal", "full"])
+
+    func appendInstanceArgs(_ dst: inout [String]) -> [String: Any]? {
+        if let pid = intArg(arguments, "pid") {
+            if pid < 1 {
+                return makeToolResult(["ok": false, "error": "Parameter 'pid' must be >= 1."], isError: true)
+            }
+            dst += ["--pid", String(pid)]
+        } else if let inst = intArg(arguments, "instance") {
+            if inst < 0 {
+                return makeToolResult(["ok": false, "error": "Parameter 'instance' must be >= 0."], isError: true)
+            }
+            dst += ["--instance", String(inst)]
+        }
+        return nil
+    }
 
     switch name {
+    case "gemini_instances":
+        cliArgs = ["instances"]
+        if boolArg(arguments, "spawn") {
+            cliArgs.append("--spawn")
+        }
+
     case "gemini_state":
         cliArgs = ["state"]
+        if let err = appendInstanceArgs(&cliArgs) { return err }
 
     case "gemini_list":
         cliArgs = ["list"]
+        if let q = stringArg(arguments, "query") {
+            cliArgs += ["--query", q]
+        }
+        let listLimit = intArg(arguments, "limit") ?? 20
+        if listLimit < 0 {
+            return makeToolResult(["ok": false, "error": "Parameter 'limit' must be >= 0."], isError: true)
+        }
+        if listLimit > 0 {
+            cliArgs += ["--limit", String(listLimit)]
+        }
+        if let err = appendInstanceArgs(&cliArgs) { return err }
 
     case "gemini_switch":
         guard let conv = stringArg(arguments, "conv") else {
             return makeToolResult(["ok": false, "error": "Missing required parameter 'conv'."], isError: true)
         }
         cliArgs = ["switch", "--conv", conv]
+        if let err = appendInstanceArgs(&cliArgs) { return err }
 
     case "gemini_read":
         cliArgs = ["read"]
         if let conv = stringArg(arguments, "conv") {
             cliArgs += ["--conv", conv]
+        }
+        let detail = stringArg(arguments, "detail") ?? "minimal"
+        guard validDetails.contains(detail) else {
+            return makeToolResult(["ok": false, "error": "Invalid 'detail': \(detail). Expected minimal|normal|full."], isError: true)
+        }
+        cliArgs += ["--detail", detail]
+        if let since = stringArg(arguments, "since") {
+            cliArgs += ["--since", since]
         }
         if let limit = intArg(arguments, "limit") {
             if limit < 1 {
@@ -536,6 +652,14 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
             }
             cliArgs += ["--limit", String(limit)]
         }
+        let maxChars = intArg(arguments, "max_chars") ?? 8000
+        if maxChars < 0 {
+            return makeToolResult(["ok": false, "error": "Parameter 'max_chars' must be >= 0."], isError: true)
+        }
+        if maxChars > 0 {
+            cliArgs += ["--max-chars", String(maxChars)]
+        }
+        if let err = appendInstanceArgs(&cliArgs) { return err }
 
     case "gemini_send", "gemini_ask":
         let isAsk = (name == "gemini_ask")
@@ -582,6 +706,18 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
         }
 
         if isAsk {
+            let detail = stringArg(arguments, "detail") ?? "minimal"
+            guard validDetails.contains(detail) else {
+                return makeToolResult(["ok": false, "error": "Invalid 'detail': \(detail). Expected minimal|normal|full."], isError: true)
+            }
+            cliArgs += ["--detail", detail]
+            let maxChars = intArg(arguments, "max_chars") ?? 8000
+            if maxChars < 0 {
+                return makeToolResult(["ok": false, "error": "Parameter 'max_chars' must be >= 0."], isError: true)
+            }
+            if maxChars > 0 {
+                cliArgs += ["--max-chars", String(maxChars)]
+            }
             let askTimeout = intArg(arguments, "timeout_sec") ?? 300
             if askTimeout < 5 || askTimeout > 1800 {
                 return makeToolResult(["ok": false, "error": "Parameter 'timeout_sec' must be between 5 and 1800."], isError: true)
@@ -594,6 +730,7 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
             }
             timeoutSec = 60.0
         }
+        if let err = appendInstanceArgs(&cliArgs) { return err }
 
     case "gemini_new_chat":
         cliArgs = ["new-chat"]
@@ -603,24 +740,28 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
             }
             cliArgs += ["--mode", mode]
         }
+        if let err = appendInstanceArgs(&cliArgs) { return err }
 
     case "gemini_set_mode":
         guard let mode = stringArg(arguments, "mode"), validModes.contains(mode) else {
             return makeToolResult(["ok": false, "error": "Parameter 'mode' is required and must be 'task' or 'chat'."], isError: true)
         }
         cliArgs = ["mode", mode]
+        if let err = appendInstanceArgs(&cliArgs) { return err }
 
     case "gemini_set_model":
         guard let model = stringArg(arguments, "model"), validModels.contains(model) else {
             return makeToolResult(["ok": false, "error": "Parameter 'model' is required and must be auto|hydrogen|neon|carbon."], isError: true)
         }
         cliArgs = ["model", model]
+        if let err = appendInstanceArgs(&cliArgs) { return err }
 
     case "gemini_set_thinking":
         guard let level = stringArg(arguments, "level"), validThinking.contains(level) else {
             return makeToolResult(["ok": false, "error": "Parameter 'level' is required and must be low|medium|high."], isError: true)
         }
         cliArgs = ["thinking", level]
+        if let err = appendInstanceArgs(&cliArgs) { return err }
 
     default:
         return makeToolResult(["ok": false, "error": "Unknown tool: \(name)"], isError: true)
@@ -649,17 +790,11 @@ func executeTool(name: String, arguments: [String: Any]) -> [String: Any] {
         ], isError: true)
     }
 
-    // Honestly surface known AX limitations in structured output
+    // Keep output compact: viewport/sidebar semantics live in initialize.instructions & schemas;
+    // here we preserve only compact boolean/numeric markers (partial, cursor, cursor_lost, truncated, total, returned).
     if name == "gemini_read" || name == "gemini_ask" {
-        if let messages = parsed["messages"] as? [Any] {
+        if parsed["partial"] == nil {
             parsed["partial"] = true
-            parsed["visible_node_count"] = messages.count
-            parsed["caveat"] = kViewportCaveat
-        }
-    } else if name == "gemini_list" {
-        if let conversations = parsed["conversations"] as? [Any] {
-            parsed["count"] = conversations.count
-            parsed["caveat"] = kSidebarCaveat
         }
     }
 
@@ -721,9 +856,9 @@ func handleRequest(_ req: [String: Any], mode: FramingMode) {
             ],
             "serverInfo": [
                 "name": "gemini-ax-mcp",
-                "version": "0.1.0"
+                "version": "0.2.0"
             ],
-            "instructions": "Controls the native macOS Gemini.app in the background via the gemini-ax CLI (macOS Accessibility API) without stealing window focus. Use gemini_ask to send and wait for a reply, or gemini_send for fire-and-forget. Note that gemini_read and gemini_ask only return text nodes currently rendered in the virtualized viewport (partial: true), not full conversation history."
+            "instructions": "Controls native macOS Gemini.app in the background via gemini-ax without stealing focus. Token-saving defaults: gemini_read/gemini_ask default to detail='minimal' (assistant reply only) + max_chars=8000; gemini_list defaults to limit=20 (use query to filter). Pass 'since' with the returned 'cursor' for incremental reads (cursor_lost:true means viewport scrolled past anchor). Transcript is virtualized (partial:true). Use gemini_instances to inspect or spawn isolated Gemini.app instances (pass instance or pid to isolate background work)."
         ]
         writeFrame(makeResultResponse(id: id, result: result), mode: mode)
 

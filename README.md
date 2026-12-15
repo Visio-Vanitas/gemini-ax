@@ -28,7 +28,7 @@ make build-cli          # 只编译，产出 cli/gemini-ax
 gemini-ax state                          # 当前模式/模型/思考强度/是否生成中
 gemini-ax list                           # 列出侧栏会话
 gemini-ax switch --conv "标题或id"       # 切换会话
-gemini-ax read [--limit N]               # 读取转录区可见文本
+gemini-ax read [--limit N] [--md] [--with-thinking]   # 读取转录（按轮次分块）
 
 gemini-ax new-chat [--mode task]         # 新建会话（可同时切 Task 模式）
 gemini-ax mode task|chat                 # 切换 Chat/Task
@@ -59,6 +59,23 @@ gemini-ax unschedule --id <id>                 # 删除定时任务
 | `--timeout <秒>` | 等待上限，默认 300 |
 | `--notify <agent>` | 完成后通过 bridge 消息总线通知该 agent |
 | `--notify-mac` | 完成后发 macOS 本地通知 |
+
+### read 的输出格式
+
+`read` 按 Gemini 的每个 `AXRow` 把转录分成轮次：
+
+```json
+{"ok":true,"action":"read","partial":true,"turns":[
+  {"role":"user","text":"..."},
+  {"role":"assistant","text":"...","summary":"..."}
+]}
+```
+
+- `role`: `user` 或 `assistant`
+- `text`: 正文
+- `summary`: 助手回复的简短摘要（可缺省）
+- 加 `--md` 输出 Markdown 分块（`### User` / `### Assistant` / `<details>Thinking...`）
+- 加 `--with-thinking` 才会包含 `thinking` 字段（推理步骤数组）——默认省略以省 token
 
 输出统一为单行 JSON：
 

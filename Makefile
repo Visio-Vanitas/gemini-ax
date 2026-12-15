@@ -18,8 +18,13 @@ build-mcp:
 
 install: build-cli build-mcp
 	@mkdir -p $(PREFIX)
-	cp $(CLI) $(PREFIX)/gemini-ax
-	cp $(MCP) $(PREFIX)/gemini-ax-mcp
+	# 必须用临时文件 + mv 原子替换：直接 cp 覆盖正在运行/被 mmap 的二进制
+	# 会导致后续执行被 SIGKILL (exit 137)
+	cp $(CLI) $(PREFIX)/gemini-ax.tmp
+	mv -f $(PREFIX)/gemini-ax.tmp $(PREFIX)/gemini-ax
+	cp $(MCP) $(PREFIX)/gemini-ax-mcp.tmp
+	mv -f $(PREFIX)/gemini-ax-mcp.tmp $(PREFIX)/gemini-ax-mcp
+	chmod +x $(PREFIX)/gemini-ax $(PREFIX)/gemini-ax-mcp
 	@echo "installed: $(PREFIX)/gemini-ax"
 	@echo "installed: $(PREFIX)/gemini-ax-mcp"
 

@@ -13,7 +13,7 @@ import ApplicationServices
 // MARK: - 常量
 
 enum C {
-    static let version = "0.1.0"
+    static let version = "0.2.0"
     static let bundleID = "com.google.GeminiMacOS"
     static let defaultAppPath = "/Applications/Gemini.app"
     static let axTimeout: Float = 8.0
@@ -80,14 +80,21 @@ final class FileLock {
     }
 }
 
-let sessionLock = FileLock(name: "session.lock", path: NSHomeDirectory() + "/.config/gemini-ax/session.lock")
-let axLock = FileLock(name: "ax.lock", path: NSHomeDirectory() + "/.config/gemini-ax/ax.lock")
+var sessionLock = FileLock(name: "session.lock", path: NSHomeDirectory() + "/.config/gemini-ax/session.lock")
+var axLock = FileLock(name: "ax.lock", path: NSHomeDirectory() + "/.config/gemini-ax/ax.lock")
 var axLockDepth = 0
+
+/// 按 Gemini.app 实例 PID 隔离双层锁，多开实例间零锁竞争。
+func configureLocks(for pid: pid_t) {
+    let base = NSHomeDirectory() + "/.config/gemini-ax"
+    sessionLock = FileLock(name: "session-\(pid).lock", path: "\(base)/session-\(pid).lock")
+    axLock = FileLock(name: "ax-\(pid).lock", path: "\(base)/ax-\(pid).lock")
+}
 
 /// 全局锁序：必须先拿 session.lock，再拿 ax.lock，禁止反向获取。
 func acquireSessionLock(action: String, timeout: Double = C.sessionLockTimeout) {
     guard sessionLock.lock(timeout: timeout) else {
-        fail(action: action, error: "another gemini-ax session operation is in progress (session.lock timeout after \(Int(timeout))s)", code: "busy")
+        fail(action: action, error: "another gemini-ax session operation is in progress (\(sessionLock.name) timeout after \(Int(timeout))s)", code: "busy")
     }
 }
 
@@ -100,7 +107,7 @@ func withAXLock<T>(action: String = "ax", timeout: Double = C.axLockTimeout, _ b
         return body()
     }
     guard axLock.lock(timeout: timeout) else {
-        fail(action: action, error: "another gemini-ax AX read/write is in progress (ax.lock timeout after \(Int(timeout))s)", code: "busy")
+        fail(action: action, error: "another gemini-ax AX read/write is in progress (\(axLock.name) timeout after \(Int(timeout))s)", code: "busy")
     }
     axLockDepth = 1
     defer {
@@ -128,6 +135,35 @@ struct Out {
     var elapsedSec: Double?
     var convID: String?
     var partial: Bool?
+    var turns: [[String: Any]]?
+    var markdown: String?
+    var cursor: String?
+    var cursorLost: Bool?
+    var hasNew: Bool?
+    var truncated: Bool?
+    var totalChars: Int?
+    var total: Int?
+    var returned: Int?
+    var pid: Int32?
+    var instances: [[String: Any]]?
+
+    private func encodeDictArray(_ arr: [[String: Any]]) -> String {
+        let rows = arr.map { d -> String in
+            var kv: [String] = []
+            for k in d.keys.sorted() {
+                let v = d[k]!
+                if let str = v as? String { kv.append("\"\(jsonEscape(k))\":\"\(jsonEscape(str))\"") }
+                else if let b = v as? Bool { kv.append("\"\(jsonEscape(k))\":\(b)") }
+                else if let n = v as? Int { kv.append("\"\(jsonEscape(k))\":\(n)") }
+                else if let n = v as? Int32 { kv.append("\"\(jsonEscape(k))\":\(n)") }
+                else if let arr = v as? [String] {
+                    kv.append("\"\(jsonEscape(k))\":[\(arr.map { "\"\(jsonEscape($0))\"" }.joined(separator: ","))]")
+                }
+            }
+            return "{" + kv.joined(separator: ",") + "}"
+        }
+        return "[" + rows.joined(separator: ",") + "]"
+    }
 
     func emit() -> Never {
         var parts: [String] = []
@@ -135,6 +171,7 @@ struct Out {
         parts.append("\"action\":\"\(jsonEscape(action))\"")
         if let cd = code { parts.append("\"code\":\"\(jsonEscape(cd))\"") }
         if let e = error { parts.append("\"error\":\"\(jsonEscape(e))\"") }
+        if let p = pid { parts.append("\"pid\":\(p)") }
         if let c = conversation { parts.append("\"conversation\":\"\(jsonEscape(c))\"") }
         if let t = text { parts.append("\"text\":\"\(jsonEscape(t))\"") }
         if let m = messages {
@@ -142,10 +179,12 @@ struct Out {
         }
         if let cs = conversations {
             let rows = cs.map { d in
-                "{" + d.map { "\"\(jsonEscape($0.key))\":\"\(jsonEscape($0.value))\"" }.joined(separator: ",") + "}"
+                "{" + d.keys.sorted().map { k in "\"\(jsonEscape(k))\":\"\(jsonEscape(d[k]!))\"" }.joined(separator: ",") + "}"
             }
             parts.append("\"conversations\":[\(rows.joined(separator: ","))]")
         }
+        if let tot = total { parts.append("\"total\":\(tot)") }
+        if let ret = returned { parts.append("\"returned\":\(ret)") }
         if let m = model { parts.append("\"model\":\"\(jsonEscape(m))\"") }
         if let t = thinking { parts.append("\"thinking\":\"\(jsonEscape(t))\"") }
         if let m = mode { parts.append("\"mode\":\"\(jsonEscape(m))\"") }
@@ -153,6 +192,14 @@ struct Out {
         if let e = elapsedSec { parts.append(String(format: "\"elapsed_sec\":%.2f", e)) }
         if let c = convID { parts.append("\"conv_id\":\"\(jsonEscape(c))\"") }
         if let p = partial { parts.append("\"partial\":\(p)") }
+        if let cur = cursor, !cur.isEmpty { parts.append("\"cursor\":\"\(jsonEscape(cur))\"") }
+        if let cl = cursorLost { parts.append("\"cursor_lost\":\(cl)") }
+        if let hn = hasNew { parts.append("\"has_new\":\(hn)") }
+        if let tr = truncated { parts.append("\"truncated\":\(tr)") }
+        if let tc = totalChars { parts.append("\"total_chars\":\(tc)") }
+        if let t = markdown { parts.append("\"markdown\":\"\(jsonEscape(t))\"") }
+        if let ts = turns { parts.append("\"turns\":\(encodeDictArray(ts))") }
+        if let ins = instances { parts.append("\"instances\":\(encodeDictArray(ins))") }
         print("{" + parts.joined(separator: ",") + "}")
         fflush(stdout)
         exit(ok ? 0 : 1)
@@ -649,6 +696,209 @@ func submit(timeout: Double = 10) -> Bool {
     return false
 }
 
+/// 一条对话轮次（按 AXRow 分块）
+struct Turn {
+    var role: String          // "user" | "assistant"
+    var text: String          // 正文（用户输入或助手回复）
+    var summary: String       // 助手的简短摘要（AXHeading 里的标题）；用户行为空
+    var thinking: [String]    // 思考步骤（如果该行有可展开的思考区）
+}
+
+/// 读取转录区并按轮次分块。
+///
+/// AX 结构（实测）：
+///   AXRow → AXCell → AXGroup
+///     ├─ AXHeading        用户输入（无正文时）；或助手摘要（有正文时）
+///     ├─ AXStaticText     助手正文 / 用户行的正文
+///     └─ AXButton(v=Collapsed|Expanded) + 兄弟 AXGroup(AXStaticText...)   思考步骤
+func readTurns(dedup: Bool = true, maxDepth: Int = 24, maxNodes: Int = 1500) -> [Turn] {
+    withAXLock(action: "read") {
+        guard let w = axMainPane() else { return [] }
+        // 定位转录容器：含 AXRow 的最内层 AXGroup
+        var tx: AXUIElement?
+        func findTx(_ el: AXUIElement, _ d: Int) {
+            if d > 14 || tx != nil { return }
+            for c in axChildren(el) where axStr(c, kAXRoleAttribute) == "AXRow" { tx = el; return }
+            for c in axChildren(el) { findTx(c, d + 1) }
+        }
+        findTx(w, 0)
+        guard let container = tx ?? findTranscriptFallback(w) else { return [] }
+
+        var turns: [Turn] = []
+        var visited = 0
+
+        for row in axChildren(container) where axStr(row, kAXRoleAttribute) == "AXRow" {
+            var heading = ""
+            var bodyParts: [String] = []
+            var thinking: [String] = []
+            var seenThinkingBtn = false
+            // 去重只在本 row 内生效：跨 row 的相同文本是不同轮次（例如连续两次都回复 "OK"）
+            var rowSeen = Set<String>()
+
+            func walkContent(_ el: AXUIElement, _ d: Int) {
+                if d > 8 || visited > maxNodes { return }
+                visited += 1
+                let role = axStr(el, kAXRoleAttribute)
+                if role == "AXHeading" {
+                    let v = axStr(el, kAXDescriptionAttribute)
+                    if !v.isEmpty { heading = v }
+                    return
+                }
+                if role == "AXStaticText" {
+                    let v = axStr(el, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if v.isEmpty || v.hasPrefix("Gemini is AI") { return }
+                    if dedup && rowSeen.contains(v) { return }
+                    rowSeen.insert(v)
+                    bodyParts.append(v)
+                    return
+                }
+                if role == "AXButton" {
+                    let v = axStr(el, kAXValueAttribute)
+                    if v == "Collapsed" || v == "Expanded" { seenThinkingBtn = true }
+                    return
+                }
+                if role == "AXGroup" && seenThinkingBtn {
+                    // 思考步骤容器：跟在思考按钮之后的兄弟 Group，内部可多层嵌套。
+                    // 判定：该子树里只有 AXStaticText（没有 AXButton/标题），
+                    // 且当前还没收集到任何正文 —— 说明它是推理步骤区。
+                    if bodyParts.isEmpty {
+                        var found: [String] = []
+                        func collect(_ e: AXUIElement, _ dd: Int) {
+                            if dd > 8 { return }
+                            if axStr(e, kAXRoleAttribute) == "AXStaticText" {
+                                let v = axStr(e, kAXValueAttribute).trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !v.isEmpty { found.append(v) }
+                            }
+                            for cc in axChildren(e) { collect(cc, dd + 1) }
+                        }
+                        collect(el, 0)
+                        if !found.isEmpty { thinking.append(contentsOf: found); return }
+                    }
+                }
+                for c in axChildren(el) { walkContent(c, d + 1) }
+            }
+            walkContent(row, 0)
+
+            // 分类
+            let body = bodyParts.joined(separator: "\n")
+            switch true {
+            case !thinking.isEmpty:
+                // 有思考步骤 -> 一定是助手行
+                turns.append(Turn(role: "assistant", text: body, summary: heading, thinking: thinking))
+            case body.isEmpty && !heading.isEmpty:
+                // 只有 heading 没有正文 -> 用户输入
+                turns.append(Turn(role: "user", text: heading, summary: "", thinking: []))
+            case !body.isEmpty && heading == body:
+                // 用户输入同时出现在 heading 和正文里
+                turns.append(Turn(role: "user", text: body, summary: "", thinking: []))
+            case !body.isEmpty:
+                // 助手回复（heading 是简短摘要）
+                turns.append(Turn(role: "assistant", text: body, summary: heading, thinking: []))
+            default:
+                break
+            }
+        }
+        return turns
+    }
+}
+
+/// 退化路径：找不到 AXRow 时返回 nil，由调用方回退到扁平文本
+func findTranscriptFallback(_ w: AXUIElement) -> AXUIElement? { nil }
+
+/// 跨进程确定性 64-bit FNV-1a 哈希（Swift Hasher 每次进程启动随机加盐，不可用作游标）
+func fnv1a64(_ s: String) -> String {
+    var h: UInt64 = 0xcbf29ce484222325
+    for b in s.utf8 {
+        h ^= UInt64(b)
+        h &*= 0x100000001b3
+    }
+    return String(format: "%016llx", h)
+}
+
+func turnCursor(_ t: Turn) -> String {
+    fnv1a64(t.role + "\u{0}" + t.text)
+}
+
+/// 按内容指纹游标切分出新增 turns；若视口滚动导致锚点丢失，返回全量可见 turns 并标 cursorLost=true
+func applySince(_ turns: [Turn], since: String?) -> (turns: [Turn], cursorLost: Bool) {
+    guard let anchor = since?.trimmingCharacters(in: .whitespacesAndNewlines), !anchor.isEmpty else {
+        return (turns, false)
+    }
+    if let idx = turns.lastIndex(where: { turnCursor($0) == anchor }) {
+        return (Array(turns.dropFirst(idx + 1)), false)
+    }
+    return (turns, true)
+}
+
+/// 尾部保留截断（聊天场景最新内容在末尾）
+func truncateTail(_ s: String, maxChars: Int) -> (text: String, truncated: Bool, totalChars: Int) {
+    let total = s.count
+    guard maxChars > 0, total > maxChars else { return (s, false, total) }
+    let tail = String(s.suffix(maxChars))
+    return ("…[truncated]\n" + tail, true, total)
+}
+
+func capThinkingSteps(_ steps: [String], stepMaxChars: Int = 300) -> [String] {
+    steps.map { s in
+        if s.count <= stepMaxChars { return s }
+        return String(s.prefix(stepMaxChars)) + "…"
+    }
+}
+
+/// 枚举所有运行中的 Gemini.app 实例（按 PID 升序稳定排序）
+func runningGeminiApps() -> [NSRunningApplication] {
+    NSWorkspace.shared.runningApplications
+        .filter { $0.bundleIdentifier == C.bundleID }
+        .sorted { $0.processIdentifier < $1.processIdentifier }
+}
+
+/// 启动一个新的独立 Gemini.app 实例（不抢前台焦点）
+func spawnGeminiInstance() -> (pid: Int32?, error: String?) {
+    let appURL = URL(fileURLWithPath: C.defaultAppPath)
+    guard FileManager.default.fileExists(atPath: appURL.path) else {
+        return (nil, "Gemini.app not found at \(C.defaultAppPath)")
+    }
+    let cfg = NSWorkspace.OpenConfiguration()
+    cfg.createsNewApplicationInstance = true
+    cfg.activates = false
+    let sem = DispatchSemaphore(value: 0)
+    var spawnedPID: Int32?
+    var errMsg: String?
+    NSWorkspace.shared.openApplication(at: appURL, configuration: cfg) { app, err in
+        if let err = err { errMsg = err.localizedDescription }
+        spawnedPID = app?.processIdentifier
+        sem.signal()
+    }
+    if sem.wait(timeout: .now() + 10.0) == .timedOut {
+        return (nil, "timeout spawning new Gemini.app instance")
+    }
+    if let e = errMsg { return (nil, e) }
+    usleep(1_000_000)
+    return (spawnedPID, nil)
+}
+
+/// 把 turns 渲染为 Markdown 分块
+func turnsToMarkdown(_ turns: [Turn]) -> String {
+    var out: [String] = []
+    for t in turns {
+        if t.role == "user" {
+            out.append("### User\n\n" + t.text)
+        } else {
+            var block = "### Assistant\n"
+            if !t.thinking.isEmpty {
+                block += "\n<details><summary>Thinking (\(t.thinking.count) steps)</summary>\n\n"
+                block += t.thinking.map { "- " + $0 }.joined(separator: "\n")
+                block += "\n</details>\n"
+            }
+            if !t.text.isEmpty {
+                block += "\n" + t.text
+            }
+            out.append(block)
+        }
+    }
+    return out.joined(separator: "\n\n---\n\n")
+}
+
 /// 读取转录区可见文本。
 /// 注意：主内容区是 WKWebView，节点多且个别节点会让 AX 调用阻塞，
 /// 因此限制深度与访问节点数，超限即返回已收集的部分。
@@ -790,6 +1040,7 @@ struct ScheduledTask: Codable {
     var lastRun: Double        // unix ts，0 表示从未跑过
     var nextRun: Double        // 下次应触发时间
     var lastResult: String?    // 最近一次结果摘要（前 200 字）
+    var instance: Int?         // 可选：绑定到指定 Gemini.app 实例索引（如 1 专供定时任务）
 }
 
 func scheduleDir() -> String {
@@ -903,9 +1154,10 @@ func executeDueTasksByFork() -> Int {
     for t in snapshot {
         guard t.enabled, now >= t.nextRun else { continue }
         ran += 1
-        var a: [String] = ["ask", "--text", t.text, "--timeout", String(Int(t.timeout))]
+        var a: [String] = ["ask", "--text", t.text, "--timeout", String(Int(t.timeout)), "--detail", "minimal"]
         if let c = t.conv { a += ["--conv", c] }
         if let m = t.mode { a += ["--mode", m] }
+        if let inst = t.instance { a += ["--instance", String(inst)] }
 
         let p = Process()
         p.executableURL = URL(fileURLWithPath: selfPath)
@@ -1035,6 +1287,15 @@ struct Args {
     var notify: String?       // 通过 bridge bus 通知的 agent 名
     var notifyMac = false     // 发送 macOS 通知
     var interval: Int = 60
+    var md = false
+    var withThinking = false
+    var detail: String?       // minimal | normal | full
+    var since: String?        // 增量读取游标（上次 read/ask 返回的 cursor）
+    var maxChars: Int = 0     // 字符预算上限（超限截断保留尾部）
+    var query: String?        // list 标题/id 关键字过滤
+    var instance: Int?        // 多开实例索引（0-based，按 PID 升序）
+    var pid: Int32?           // 直接指定 Gemini.app PID
+    var spawn = false         // instances --spawn 启动新实例
 
     /// 从原始参数里取 --key 的整数值
     func intArg(_ key: String) -> Int? {
@@ -1076,6 +1337,15 @@ func parseArgs() -> Args {
         case "--notify": a.notify = val()
         case "--notify-mac": a.notifyMac = true
         case "--interval": a.interval = Int(val()) ?? 60
+        case "--md": a.md = true
+        case "--with-thinking": a.withThinking = true
+        case "--detail": a.detail = val().lowercased()
+        case "--since": a.since = val()
+        case "--max-chars": a.maxChars = Int(val()) ?? 0
+        case "--query": a.query = val()
+        case "--instance": a.instance = Int(val())
+        case "--pid": a.pid = Int32(val())
+        case "--spawn": a.spawn = true
         case "--json": a.json = true
         case "-h", "--help": usage()
         case "--version", "-V": a.sub = "version"
@@ -1084,6 +1354,12 @@ func parseArgs() -> Args {
             positional.append(x)
         }
         i += 1
+    }
+    if a.pid == nil, let envPid = ProcessInfo.processInfo.environment["GEMINI_AX_PID"], let p = Int32(envPid) {
+        a.pid = p
+    }
+    if a.instance == nil, let envInst = ProcessInfo.processInfo.environment["GEMINI_AX_INSTANCE"], let idx = Int(envInst) {
+        a.instance = idx
     }
     if let first = positional.first, a.sub.isEmpty {
         a.sub = first
@@ -1098,24 +1374,33 @@ func usage() -> Never {
     gemini-ax — 无焦点驱动 Gemini 桌面客户端
 
     USAGE
-      gemini-ax list                          列出所有会话
-      gemini-ax state                         当前状态（模式/模型/思考强度/是否生成中）
-      gemini-ax switch --conv <标题|id>       切换会话
-      gemini-ax read [--conv X] [--limit N]   读取转录区可见文本
-      gemini-ax delete --conv <标题|id> [-y]  删除会话（-y 跳过二次确认；已知不生效，见 README）
+      gemini-ax instances [--spawn]                 列出所有 Gemini 实例（或启动新实例）
+      gemini-ax list [--query Q] [--limit N]        列出/过滤侧栏会话
+      gemini-ax state                               当前状态（模式/模型/思考强度/是否生成中）
+      gemini-ax switch --conv <标题|id>             切换会话
+      gemini-ax read [--conv X] [--limit N] [--since C] [--detail minimal|normal|full] [--max-chars N]
+      gemini-ax delete --conv <标题|id> [-y]        删除会话（-y 跳过二次确认；已知不生效，见 README）
 
     TIMERS
-      gemini-ax schedule --text "..." --every 30m [--conv X] [--mode task]
+      gemini-ax schedule --text "..." --every 30m [--conv X] [--mode task] [--instance N]
       gemini-ax schedule --text "..." --once --at 09:30
-      gemini-ax schedule                    列出所有定时任务
-      gemini-ax unschedule --id <id>        删除定时任务
-      gemini-ax tick [--dry-run]            执行到期任务（launchd 每分钟调用）
-      gemini-ax send --text <内容> [选项]     注入并发送
-      gemini-ax ask  --text <内容> [选项]     发送 + 等待完成 + 返回回复
-      gemini-ax new-chat [--mode task|chat]   新建会话
-      gemini-ax mode task|chat                切换 Chat/Task 模式
-      gemini-ax model <关键词>                选择模型 (auto/hydrogen/neon/carbon)
-      gemini-ax thinking <low|medium|high>    设置思考强度
+      gemini-ax schedule                            列出所有定时任务
+      gemini-ax unschedule --id <id>                删除定时任务
+      gemini-ax tick [--dry-run]                    执行到期任务
+      gemini-ax send --text <内容> [选项]           注入并发送
+      gemini-ax ask  --text <内容> [选项]           发送 + 等待完成 + 返回回复
+      gemini-ax new-chat [--mode task|chat]         新建会话
+      gemini-ax mode task|chat                      切换 Chat/Task 模式
+      gemini-ax model <关键词>                      选择模型 (auto/hydrogen/neon/carbon)
+      gemini-ax thinking <low|medium|high>          设置思考强度
+
+    全局/输出选项
+      --instance <N>       指定多开实例索引（0-based，按 PID 升序；亦支持 GEMINI_AX_INSTANCE）
+      --pid <PID>          直接指定 Gemini.app 进程 PID（亦支持 GEMINI_AX_PID）
+      --detail <级别>      minimal（仅最后一条助手正文）| normal（无 thinking）| full（含 thinking）
+      --since <cursor>     增量读取：只返回该游标之后新增的 turns
+      --max-chars <N>      字符上限（超限保留尾部并标记 truncated:true）
+      --query <关键词>     list 按标题或 id 子串过滤
 
     SEND/ASK 选项
       --conv <标题|id>     目标会话（省略则用当前会话）
@@ -1128,7 +1413,6 @@ func usage() -> Never {
       --no-submit          只注入不发送
       --wait               发送后等待生成完成（ask 默认开启）
       --timeout <秒>       等待上限，默认 300
-      --json               输出 JSON（默认即 JSON）
       --notify <agent>     完成后通过 bridge bus 通知该 agent
       --notify-mac         完成后发 macOS 本地通知
 
@@ -1156,8 +1440,40 @@ if args.sub == "version" {
     exit(0)
 }
 
-// 非 AX 命令先分发：保证 daemon / schedule / unschedule / tick 绝不初始化或触碰 AXUIElement
+// 非单实例 AX 命令先分发：保证 daemon / schedule / unschedule / tick / instances 绝不误触主实例锁
 switch args.sub {
+case "instances":
+    var o = Out()
+    o.action = "instances"
+    if args.spawn {
+        let r = spawnGeminiInstance()
+        if let err = r.error { fail(action: "instances", error: err) }
+        o.pid = r.pid
+    }
+    let apps = runningGeminiApps()
+    let trusted = AXIsProcessTrusted()
+    var rows: [[String: Any]] = []
+    for (idx, a) in apps.enumerated() {
+        var title = ""
+        if trusted {
+            let el = AXUIElementCreateApplication(a.processIdentifier)
+            AXUIElementSetMessagingTimeout(el, 2.0)
+            if let w = axAttr(el, kAXMainWindowAttribute) as! AXUIElement? {
+                title = axStr(w, kAXTitleAttribute)
+            }
+        }
+        rows.append([
+            "index": idx,
+            "pid": a.processIdentifier,
+            "active": a.isActive,
+            "title": title
+        ])
+    }
+    o.instances = rows
+    o.total = rows.count
+    o.ok = true
+    o.emit()
+
 case "daemon":
     let iv = args.intArg("--interval") ?? 60
     exit(Int32(runDaemon(intervalSec: iv)))
@@ -1171,7 +1487,8 @@ case "schedule":
         if tasks.isEmpty { print("[]"); exit(0) }
         for t in tasks {
             let next = t.nextRun > 0 ? ISO8601DateFormatter().string(from: Date(timeIntervalSince1970: t.nextRun)) : "-"
-            print("[\(t.id)] enabled=\(t.enabled) every=\(Int(t.everySec))s next=\(next)")
+            let instStr = t.instance.map { " instance=\($0)" } ?? ""
+            print("[\(t.id)] enabled=\(t.enabled) every=\(Int(t.everySec))s next=\(next)\(instStr)")
             print("    conv=\(t.conv ?? "<current>") text=\(t.text.prefix(60))")
             if let r = t.lastResult { print("    last=\(r.prefix(80))") }
         }
@@ -1188,7 +1505,7 @@ case "schedule":
     let next = args.once ? (parseAt(args.at) ?? nowTs()) : (nowTs() + everySec)
     tasks.append(ScheduledTask(id: id, conv: args.conv, text: raw, everySec: everySec,
                                mode: args.mode, timeout: args.timeout, enabled: true,
-                               lastRun: 0, nextRun: next, lastResult: nil))
+                               lastRun: 0, nextRun: next, lastResult: nil, instance: args.instance))
     saveSchedule(tasks)
     _ = ensureTickDaemon(intervalSec: 60)
     print("{\"ok\":true,\"id\":\"\(jsonEscape(id))\",\"every_sec\":\(Int(everySec)),\"next_run\":\(next)}")
@@ -1208,10 +1525,27 @@ default:
     break
 }
 
-guard let app = NSWorkspace.shared.runningApplications.first(where: { $0.bundleIdentifier == C.bundleID }) else {
+let geminiApps = runningGeminiApps()
+guard !geminiApps.isEmpty else {
     fail(action: args.sub.isEmpty ? "init" : args.sub, error: "Gemini is not running")
 }
+let app: NSRunningApplication
+if let wantPID = args.pid {
+    guard let hit = geminiApps.first(where: { $0.processIdentifier == wantPID }) else {
+        let avail = geminiApps.map { String($0.processIdentifier) }.joined(separator: ", ")
+        fail(action: args.sub, error: "Gemini instance with pid \(wantPID) not found (running: \(avail))")
+    }
+    app = hit
+} else if let idx = args.instance {
+    guard idx >= 0 && idx < geminiApps.count else {
+        fail(action: args.sub, error: "Gemini instance index \(idx) out of range (running: \(geminiApps.count))")
+    }
+    app = geminiApps[idx]
+} else {
+    app = geminiApps[0]
+}
 axPID = app.processIdentifier
+configureLocks(for: axPID)
 axApp = AXUIElementCreateApplication(axPID)
 AXUIElementSetMessagingTimeout(axApp, C.axTimeout)
 let sysWide = AXUIElementCreateSystemWide()
@@ -1228,15 +1562,27 @@ switch args.sub {
 case "list":
     let convs = withAXLock(action: "list") { listConversations() }
     let known = loadConvModels()
-    out.conversations = convs.map { c in
+    var filtered = convs
+    if let q = args.query?.trimmingCharacters(in: .whitespacesAndNewlines), !q.isEmpty {
+        let low = q.lowercased()
+        filtered = filtered.filter { $0.title.lowercased().contains(low) || $0.id.lowercased().contains(low) }
+    }
+    let totalCount = filtered.count
+    if args.limit > 0, filtered.count > args.limit {
+        filtered = Array(filtered.prefix(args.limit))
+    }
+    out.conversations = filtered.map { c in
         var row = ["id": c.id, "title": c.title]
         if let m = known[c.id] { row["model"] = m }
         return row
     }
+    out.total = totalCount
+    out.returned = filtered.count
     out.ok = true
 
 case "state":
     withAXLock(action: "state") {
+        out.pid = axPID
         out.convID = currentConvID()
         out.mode = currentMode()
         out.model = currentModel()
@@ -1264,14 +1610,66 @@ case "delete":
     out.ok = true
 
 case "read":
+    if let detail = args.detail, !["minimal", "normal", "full"].contains(detail) {
+        fail(action: "read", error: "invalid --detail '\(detail)' (expected minimal|normal|full)")
+    }
     if let q = args.conv {
         acquireSessionLock(action: "read")
         guard switchConversation(q) else { fail(action: "read", error: "conversation not found: \(q)") }
     }
-    var msgs = readVisible()
-    if args.limit > 0, msgs.count > args.limit { msgs = Array(msgs.suffix(args.limit)) }
-    out.messages = msgs
-    out.text = msgs.joined(separator: "\n")
+    let allTurns = readTurns()
+    if let lastTurn = allTurns.last { out.cursor = turnCursor(lastTurn) }
+    let sliced = applySince(allTurns, since: args.since)
+    var turns = sliced.turns
+    if args.since != nil {
+        out.hasNew = !turns.isEmpty
+        if sliced.cursorLost { out.cursorLost = true }
+    }
+    if args.limit > 0, turns.count > args.limit { turns = Array(turns.suffix(args.limit)) }
+
+    if args.md {
+        let md = turnsToMarkdown(turns)
+        let t = truncateTail(md, maxChars: args.maxChars)
+        out.markdown = t.text
+        if t.truncated { out.truncated = true; out.totalChars = t.totalChars }
+    } else if args.detail == "minimal" {
+        // 省 token 模式：仅返回最后一条 assistant 回复正文（不回显 user、不带 thinking/summary）
+        let lastAssistant = turns.last(where: { $0.role == "assistant" })?.text ?? ""
+        let t = truncateTail(lastAssistant, maxChars: args.maxChars)
+        out.text = t.text
+        if t.truncated { out.truncated = true; out.totalChars = t.totalChars }
+    } else {
+        let includeThinking = args.withThinking || args.detail == "full"
+        let includeSummary = (args.detail == nil || args.detail == "full")
+        var remaining = args.maxChars
+        var anyTruncated = false
+        var origTotal = 0
+        var built: [[String: Any]] = []
+        for turn in turns.reversed() {
+            origTotal += turn.text.count
+            var txt = turn.text
+            if args.maxChars > 0 {
+                if remaining <= 0 {
+                    anyTruncated = true
+                    continue
+                }
+                if txt.count > remaining {
+                    let t = truncateTail(txt, maxChars: remaining)
+                    txt = t.text
+                    anyTruncated = true
+                    remaining = 0
+                } else {
+                    remaining -= txt.count
+                }
+            }
+            var d: [String: Any] = ["role": turn.role, "text": txt]
+            if includeSummary && !turn.summary.isEmpty { d["summary"] = turn.summary }
+            if includeThinking && !turn.thinking.isEmpty { d["thinking"] = capThinkingSteps(turn.thinking) }
+            built.append(d)
+        }
+        out.turns = built.reversed()
+        if anyTruncated { out.truncated = true; out.totalChars = origTotal }
+    }
     out.partial = true   // 转录区虚拟化：只包含视口内节点
     out.ok = true
 
@@ -1387,7 +1785,13 @@ case "send", "ask":
         guard ok else { fail(action: args.sub, error: "failed to set thinking \(t)") }
     }
 
-    // 记录基线：视口文本 + 轮次数（用于提取本次新增的回复）
+    if let detail = args.detail, !["minimal", "normal", "full"].contains(detail) {
+        fail(action: args.sub, error: "invalid --detail '\(detail)' (expected minimal|normal|full)")
+    }
+
+    // 记录基线：结构化 turns 游标 + 扁平视口文本 + 轮次数（用于提取本次新增回复）
+    let baselineTurns = readTurns()
+    let baselineCursor = baselineTurns.last.map(turnCursor)
     let baseline = readVisible()
     let turnsBefore = withAXLock(action: args.sub) { currentTurnCount() }
 
@@ -1399,41 +1803,75 @@ case "send", "ask":
         out.emit()
     }
     guard submit() else { fail(action: args.sub, error: "submit failed (send_button never became enabled)") }
+    if !isAsk && !args.wait, let bc = baselineCursor {
+        out.cursor = bc
+    }
 
     if isAsk || args.wait {
         let start = Date()
         let done = waitIdle(timeout: args.timeout, action: args.sub)
         out.elapsedSec = Date().timeIntervalSince(start)
         out.generating = withAXLock(action: args.sub) { isGenerating() }
-        // 重取窗口，避免长时间等待后旧引用失效
-        var msgs = readVisible()
-        if msgs.isEmpty {
+
+        // 优先走结构化 readTurns()，天然剥离用户输入与思考步骤
+        var afterTurns = readTurns()
+        if afterTurns.isEmpty {
             usleep(1_500_000)
-            msgs = readVisible()
+            afterTurns = readTurns()
         }
-        // 增量提取：扣掉注入前已存在的文本（可能因滚动而顺序变化，按内容匹配）
-        var fresh = diffNewMessages(baseline: baseline, current: msgs, prompt: text)
-        // 兜底：内容完全重复导致 diff 为空，但轮次确实增加了 —— 取最后一条非 prompt 文本
-        if fresh.isEmpty {
-            let turnsAfter = withAXLock(action: args.sub) { currentTurnCount() }
-            if turnsBefore >= 0 && turnsAfter > turnsBefore {
-                let promptTrim = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                let candidates = msgs.filter {
-                    let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
-                    return !t.isEmpty && t != promptTrim && !t.hasPrefix("Gemini is AI")
+        if let lastTurn = afterTurns.last { out.cursor = turnCursor(lastTurn) }
+        let newTurns = applySince(afterTurns, since: baselineCursor).turns
+        let newAssistantTurns = newTurns.filter { $0.role == "assistant" }
+
+        var replyText = ""
+        var fresh: [String] = []
+        if !newAssistantTurns.isEmpty {
+            fresh = newAssistantTurns.map { $0.text }.filter { !$0.isEmpty }
+            replyText = fresh.joined(separator: "\n\n")
+            if args.detail == "full" || args.withThinking {
+                out.turns = newAssistantTurns.map { t in
+                    var d: [String: Any] = ["role": t.role, "text": t.text]
+                    if !t.summary.isEmpty { d["summary"] = t.summary }
+                    if !t.thinking.isEmpty { d["thinking"] = capThinkingSteps(t.thinking) }
+                    return d
                 }
-                if let last = candidates.last { fresh = [last] }
             }
+        } else {
+            // 回退到扁平 diff（兼容无 AXRow 结构或视口滚动后）
+            var msgs = readVisible()
+            if msgs.isEmpty {
+                usleep(1_500_000)
+                msgs = readVisible()
+            }
+            fresh = diffNewMessages(baseline: baseline, current: msgs, prompt: text)
+            if fresh.isEmpty {
+                let turnsAfter = withAXLock(action: args.sub) { currentTurnCount() }
+                if turnsBefore >= 0 && turnsAfter > turnsBefore {
+                    let promptTrim = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let candidates = msgs.filter {
+                        let t = $0.trimmingCharacters(in: .whitespacesAndNewlines)
+                        return !t.isEmpty && t != promptTrim && !t.hasPrefix("Gemini is AI")
+                    }
+                    if let last = candidates.last { fresh = [last] }
+                }
+            }
+            replyText = fresh.joined(separator: "\n")
         }
-        out.messages = fresh
-        out.text = fresh.joined(separator: "\n")
+
+        let capped = truncateTail(replyText, maxChars: args.maxChars)
+        out.text = capped.text
+        if capped.truncated { out.truncated = true; out.totalChars = capped.totalChars }
+        // v0.1.0 兼容：未指定 --detail 时保留 messages；指定 --detail minimal/normal 时不再双倍重复输出 messages
+        if args.detail == nil {
+            out.messages = fresh
+        }
         out.partial = true
         if !done {
             out.ok = false
             out.error = "timeout waiting for completion; partial output captured"
             out.emit()
         }
-        if fresh.isEmpty { out.error = "no new visible transcript text (virtualized viewport may have scrolled)" }
+        if replyText.isEmpty { out.error = "no new visible transcript text (virtualized viewport may have scrolled)" }
     }
     out.conversation = withAXLock(action: args.sub) { axWindow().map { axStr($0, kAXTitleAttribute) } ?? "" }
 
